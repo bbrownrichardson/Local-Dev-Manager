@@ -24,6 +24,7 @@
   // ── Initial theme load ──────────────────────────────────────────
   window.api.getSettings().then(function (s) {
     S.terminalThemeSetting = s.terminalTheme || 'system';
+    S.terminalLinkClick = s.terminalLinkClick === 'click' ? 'click' : 'cmd';
     applyTheme(s.theme);
     App.terminal.applyTerminalTheme();
   });

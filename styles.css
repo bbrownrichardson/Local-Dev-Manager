@@ -280,10 +280,13 @@ body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-
 .tunnel-open:hover { color: var(--text); background: rgba(255,255,255,0.08); }
 
 /* Terminal sub-tabs bar */
-.terminal-tabs-bar { display: flex; align-items: center; gap: 2px; padding: 0 16px; margin-bottom: 0; }
-.term-tab { display: flex; align-items: center; gap: 4px; padding: 4px 10px; border: none; border-radius: 6px 6px 0 0; background: rgba(255,255,255,0.04); color: var(--text-dim); font-size: 11px; font-family: 'SF Mono', Monaco, monospace; cursor: pointer; transition: all 0.1s; }
+.terminal-tabs-bar { display: flex; align-items: center; gap: 2px; padding: 0 16px; margin-bottom: 0; overflow-x: auto; overflow-y: hidden; scrollbar-width: none; }
+.terminal-tabs-bar::-webkit-scrollbar { display: none; }
+.term-tab { flex-shrink: 0; max-width: 200px; display: flex; align-items: center; gap: 4px; padding: 4px 10px; border: none; border-radius: 6px 6px 0 0; background: rgba(255,255,255,0.04); color: var(--text-dim); font-size: 11px; font-family: 'SF Mono', Monaco, monospace; cursor: pointer; transition: all 0.1s; }
 .term-tab:hover { background: rgba(255,255,255,0.08); color: var(--text); }
-.term-tab.active { background: #0a0a0a; color: var(--text); }
+.term-tab.active { background: var(--log-bg, #0a0a0a); color: var(--log-text, var(--text)); }
+.term-tab-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.term-tab-rename { width: 110px; padding: 0 4px; border: 1px solid var(--accent); border-radius: 3px; background: var(--log-bg, #0a0a0a); color: var(--log-text, var(--text)); font: inherit; outline: none; }
 .term-tab-close { font-size: 13px; line-height: 1; margin-left: 2px; opacity: 0.4; cursor: pointer; }
 .term-tab-close:hover { opacity: 1; color: var(--red); }
 .term-tab-add { color: var(--text-dim); font-size: 13px; padding: 4px 8px; }
@@ -325,7 +328,8 @@ body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-
 .terminal-search-bar button:hover { color: #fff; background: var(--accent); border-color: var(--accent); }
 
 /* Terminal container */
-.terminal-container { flex: 1; padding: 8px; background: var(--terminal-bg, #0a0a0a); margin: 0 16px 16px; border-radius: 0 var(--radius-sm) var(--radius-sm) var(--radius-sm); overflow: hidden; }
+.terminal-container { flex: 1; padding: 8px; background: var(--log-bg, #0a0a0a); margin: 0 16px 16px; border-radius: 0 var(--radius-sm) var(--radius-sm) var(--radius-sm); overflow: hidden; }
+.terminal-container .term-host { width: 100%; height: 100%; }
 .terminal-container .xterm { height: 100%; }
 .terminal-placeholder { display: flex; align-items: center; justify-content: center; height: 100%; color: var(--text-dim); font-size: 13px; }
 .terminal-placeholder code { background: var(--surface2); padding: 2px 8px; border-radius: 4px; font-size: 12px; margin: 0 4px; }
@@ -378,6 +382,13 @@ body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-
 .deps-eco-count.ok { color: var(--green); }
 
 /* Port conflict warning */
+.port-busy-banner { display: flex; align-items: center; gap: 12px; margin: 0 16px 6px; padding: 8px 12px; background: rgba(253, 203, 110, 0.1); border: 1px solid rgba(253, 203, 110, 0.3); border-radius: var(--radius-sm); font-size: 12px; color: var(--yellow); }
+.port-busy-banner.attempted { background: rgba(225, 112, 85, 0.12); border-color: rgba(225, 112, 85, 0.4); color: var(--red); }
+.port-busy-text { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
+.port-busy-text code { color: var(--text-dim); font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.port-busy-actions { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
+.port-busy-actions .btn { padding: 4px 10px; font-size: 11px; }
+.port-busy-dismiss { background: none; border: none; color: var(--text-dim); font-size: 16px; cursor: pointer; padding: 0 4px; }
 .port-conflict-warning { margin: 0 16px 4px; padding: 6px 12px; background: rgba(253, 203, 110, 0.1); border: 1px solid rgba(253, 203, 110, 0.3); border-radius: var(--radius-sm); font-size: 12px; color: var(--yellow); }
 
 /* System logs panel */

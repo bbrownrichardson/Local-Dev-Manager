@@ -18,9 +18,8 @@ App.state = {
   dragSrcIdx: null,
   projectSearch: '',
   activeDetailTab: 'output', // 'output' | 'terminal' | 'scripts' | 'deps' | 'git' | 'env'
-  activeTerminals: {}, // terminalId -> { term, fitAddon, resizeObserver, projectId }
-  projectTerminalTabs: {}, // projectId -> { tabs: [{ id, label }], activeTab: terminalId, nextIdx: 1 }
-  MAX_TERMINALS: 5,
+  activeTerminals: {}, // terminalId -> { term, fitAddon, searchAddon, resizeObserver, el, projectId } (kept alive across tab switches)
+  projectTerminalTabs: {}, // projectId -> { tabs: [{ id, label, name? }], activeTab: terminalId, nextIdx: 1 }
   scriptOutputs: {}, // projectId:scriptName -> string
   runningScriptKeys: new Set(),
   unifiedLogs: [],
@@ -32,6 +31,7 @@ App.state = {
   gitDiffExpanded: {},
   terminalFontSize: 13,
   terminalThemeSetting: 'dark',
+  terminalLinkClick: 'cmd', // 'cmd' (Cmd/Ctrl+click) or 'click'
   currentThemeSetting: 'system',
   currentModalMode: 'existing',
   selectedTpl: 'vite-react',

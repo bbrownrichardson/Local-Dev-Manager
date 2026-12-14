@@ -5,7 +5,7 @@ const { execSync, execFileSync } = require('child_process');
 
 // Core
 const config = require('../core/config');
-const { startProject, stopProject, getRunningProcesses } = require('../core/process-manager');
+const { startProject, stopProject, getRunningProcesses, checkProjectPort, freeProjectPort } = require('../core/process-manager');
 const logger = require('../core/logger');
 
 // Services
@@ -50,6 +50,16 @@ function registerAll() {
     catch (e) { console.error('Error in stop-project:', e); return { error: e.message }; }
   });
 
+  ipcMain.handle('check-project-port', async (_e, project) => {
+    try { return checkProjectPort(project); }
+    catch (e) { console.error('Error in check-project-port:', e); return null; }
+  });
+
+  ipcMain.handle('free-project-port', async (_e, project) => {
+    try { return freeProjectPort(project); }
+    catch (e) { console.error('Error in free-project-port:', e); return { error: e.message }; }
+  });
+
   ipcMain.handle('get-logs', async (_e, projectId) => {
     try {
       const entry = getRunningProcesses().get(projectId);
@@ -69,7 +79,13 @@ function registerAll() {
 
   // ── Shell / OS ─────────────────────────────────────────────────────
   ipcMain.handle('open-url', async (_e, url) => {
-    try { const { shell } = require('electron'); shell.openExternal(url); return true; }
+    try {
+      const { shell } = require('electron');
+      const proto = new URL(String(url)).protocol;
+      if (proto !== 'http:' && proto !== 'https:') return { error: 'Only http(s) links can be opened' };
+      await shell.openExternal(url);
+      return true;
+    }
     catch (e) { console.error('Error in open-url:', e); return { error: e.message }; }
   });
 

@@ -226,11 +226,16 @@
     if (S.activeDetailTab === 'env') App.env.renderEnvPanel(p);
 
     App.ports.checkPortConflicts();
+    if (hasCommand && !isRunning && p.url) App.ports.checkProjectPortBusy(p);
 
     const btnToggle = document.getElementById('btn-toggle');
     if (btnToggle) btnToggle.addEventListener('click', async () => {
       if (isRunning) { await window.api.stopProject(p.id); }
-      else { S.logBuffers[p.id] = []; if (viewer) viewer.textContent = ''; await window.api.startProject(p); }
+      else {
+        // Don't start into a port someone else holds — show who and offer to kill it.
+        if (await App.ports.checkProjectPortBusy(p, { attempted: true })) return;
+        S.logBuffers[p.id] = []; if (viewer) viewer.textContent = ''; await window.api.startProject(p);
+      }
     });
 
     const btnRestart = document.getElementById('btn-restart');
@@ -328,27 +333,20 @@
       });
     } else if (S.activeDetailTab === 'terminal') {
       var state = App.terminal.ensureProjectTabs(p.id);
-      var activeTermId = state.activeTab;
       controls.innerHTML =
         '<button class="btn btn-edit" id="btn-kill-terminal" style="padding:4px 10px;font-size:10px;">Kill</button>' +
         '<button class="btn btn-edit" id="btn-restart-terminal" style="padding:4px 10px;font-size:10px;">Restart</button>';
       document.getElementById('btn-kill-terminal').addEventListener('click', async () => {
+        var activeTermId = state.activeTab;
         await window.api.destroyTerminal(activeTermId);
-        if (S.activeTerminals[activeTermId]) {
-          try { S.activeTerminals[activeTermId].term.dispose(); } catch (_) {}
-          if (S.activeTerminals[activeTermId].resizeObserver) S.activeTerminals[activeTermId].resizeObserver.disconnect();
-          delete S.activeTerminals[activeTermId];
-        }
+        App.terminal.disposeTerminal(activeTermId);
         var container = document.getElementById('terminal-container');
         if (container) container.innerHTML = '<div class="terminal-placeholder">Terminal killed. Click <b>Restart</b> or add a new tab.</div>';
       });
       document.getElementById('btn-restart-terminal').addEventListener('click', async () => {
+        var activeTermId = state.activeTab;
         await window.api.destroyTerminal(activeTermId);
-        if (S.activeTerminals[activeTermId]) {
-          try { S.activeTerminals[activeTermId].term.dispose(); } catch (_) {}
-          if (S.activeTerminals[activeTermId].resizeObserver) S.activeTerminals[activeTermId].resizeObserver.disconnect();
-          delete S.activeTerminals[activeTermId];
-        }
+        App.terminal.disposeTerminal(activeTermId);
         await App.terminal.mountTerminal(p, activeTermId);
       });
     } else if (S.activeDetailTab === 'scripts') {
@@ -457,6 +455,7 @@
     document.getElementById('settings-terminal').value = settings.terminal || 'Terminal';
     document.getElementById('settings-theme').value = settings.theme || 'dark';
     document.getElementById('settings-terminal-theme').value = settings.terminalTheme || 'system';
+    document.getElementById('settings-terminal-links').value = settings.terminalLinkClick === 'click' ? 'click' : 'cmd';
     document.getElementById('settings-notification-sound').checked = settings.notificationSound !== false;
     // AI tool custom select
     var currentAi = settings.aiTool || '';
@@ -525,6 +524,8 @@
     settings.terminal = document.getElementById('settings-terminal').value;
     settings.theme = document.getElementById('settings-theme').value;
     settings.terminalTheme = document.getElementById('settings-terminal-theme').value;
+    settings.terminalLinkClick = document.getElementById('settings-terminal-links').value;
+    S.terminalLinkClick = settings.terminalLinkClick;
     settings.notificationSound = document.getElementById('settings-notification-sound').checked;
     settings.aiTool = document.getElementById('settings-ai-tool')._value || '';
     // Save current command override

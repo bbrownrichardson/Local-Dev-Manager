@@ -4,6 +4,8 @@ contextBridge.exposeInMainWorld('api', {
   getProjects: () => ipcRenderer.invoke('get-projects'),
   saveProjects: (projects) => ipcRenderer.invoke('save-projects', projects),
   startProject: (project) => ipcRenderer.invoke('start-project', project),
+  checkProjectPort: (project) => ipcRenderer.invoke('check-project-port', project),
+  freeProjectPort: (project) => ipcRenderer.invoke('free-project-port', project),
   stopProject: (id) => ipcRenderer.invoke('stop-project', id),
   getLogs: (id) => ipcRenderer.invoke('get-logs', id),
   getPersistedLogs: (id) => ipcRenderer.invoke('get-persisted-logs', id),

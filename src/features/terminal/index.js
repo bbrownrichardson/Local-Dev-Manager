@@ -15,7 +15,8 @@ const ptyBuffers = new Map();   // terminalId -> string (last ~50KB of output)
 
 // Constants
 const PTY_BUFFER_LIMIT = 50000;
-const MAX_TERMINALS_PER_PROJECT = 5;
+// Safety net against runaway tab creation, not a UX limit.
+const MAX_TERMINALS_PER_PROJECT = 50;
 
 // Holder for getMainWindow function
 let getMainWindow;

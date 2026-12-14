@@ -14,7 +14,7 @@ if (app.isPackaged) {
 // ── Core modules (load early — logger intercepts console.*) ──────────
 const logger = require('./src/core/logger');
 const config = require('./src/core/config');
-const { startProject, stopProject, getRunningProcesses, setTunnelStopper } = require('./src/core/process-manager');
+const { startProject, stopProject, stopAllProjects, getRunningProcesses, setTunnelStopper } = require('./src/core/process-manager');
 const { createWindow, getMainWindow } = require('./src/core/window');
 const tray = require('./src/core/tray');
 
@@ -46,7 +46,13 @@ ipcHandlers.registerAll();
 // ── App lifecycle ────────────────────────────────────────────────────
 let isQuitting = false;
 
-app.on('before-quit', () => { isQuitting = true; });
+app.on('before-quit', () => {
+  isQuitting = true;
+  // Synchronously kill all running project processes so none survive as
+  // orphans after the app exits. stopProject blocks ~400ms each (SIGTERM →
+  // wait → SIGKILL → port reclaim), which is fine during shutdown.
+  stopAllProjects();
+});
 
 app.whenReady().then(() => {
   // Custom menu with app shortcuts routed through IPC so they work
@@ -92,8 +98,8 @@ app.whenReady().then(() => {
 });
 
 app.on('window-all-closed', () => {
-  // Clean up all running processes
-  for (const [id] of getRunningProcesses()) stopProject(id);
+  // Clean up all running processes (synchronous SIGTERM→SIGKILL→port reclaim)
+  stopAllProjects();
   if (process.platform !== 'darwin') app.quit();
 });
 

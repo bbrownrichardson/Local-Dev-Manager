@@ -1,7 +1,12 @@
-const { BrowserWindow } = require('electron');
+const { BrowserWindow, shell } = require('electron');
 const path = require('path');
 
 let mainWindow = null;
+
+function isWebUrl(url) {
+  try { const u = new URL(url); return u.protocol === 'http:' || u.protocol === 'https:'; }
+  catch (_) { return false; }
+}
 
 /**
  * Create the main application window.
@@ -18,6 +23,20 @@ function createWindow() {
     },
   });
   mainWindow.loadFile('index.html');
+
+  // Never open Electron child windows (they would inherit our preload and
+  // its window.api). Web links go to the user's default browser instead.
+  mainWindow.webContents.setWindowOpenHandler(({ url }) => {
+    if (isWebUrl(url)) shell.openExternal(url);
+    return { action: 'deny' };
+  });
+  // Block navigating the app window away from index.html (link clicks,
+  // dropped files, etc.).
+  mainWindow.webContents.on('will-navigate', (e, url) => {
+    if (url === mainWindow.webContents.getURL()) return;
+    e.preventDefault();
+    if (isWebUrl(url)) shell.openExternal(url);
+  });
   return mainWindow;
 }
 
