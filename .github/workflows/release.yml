@@ -37,7 +37,7 @@ concurrency:
 
 jobs:
   # Decides whether to release. Runs no project code, so it alone may check
-  # that RELEASE_TOKEN exists (fail before building anything if it's missing).
+  # that the release bot's secrets exist (fail before building if missing).
   plan:
     runs-on: ubuntu-latest
     environment: production
@@ -52,7 +52,7 @@ jobs:
         id: plan
         env:
           GH_TOKEN: ${{ github.token }}   # read-only lookup of the merged PR
-          HAS_RELEASE_TOKEN: ${{ secrets.RELEASE_TOKEN != '' }}
+          HAS_RELEASE_TOKEN: ${{ secrets.RELEASE_APP_ID != '' && secrets.RELEASE_APP_PRIVATE_KEY != '' }}
           EVENT: ${{ github.event_name }}
           INPUT_BUMP: ${{ inputs.bump }}
           SHA: ${{ github.sha }}
@@ -60,7 +60,7 @@ jobs:
         run: |
           set -euo pipefail
           if [ "$HAS_RELEASE_TOKEN" != "true" ]; then
-            echo "::error::RELEASE_TOKEN secret is not set (production environment)."
+            echo "::error::RELEASE_APP_ID / RELEASE_APP_PRIVATE_KEY secrets are not set (production environment)."
             exit 1
           fi
           if [ "$EVENT" = "workflow_dispatch" ]; then
@@ -113,7 +113,7 @@ jobs:
       RCLONE_REMOTE: gdrive
       UPDATE_MANIFEST_ID: ${{ secrets.UPDATE_MANIFEST_ID }}
       # No GitHub write/admin token in this job: npm install/test/build code
-      # runs here. RELEASE_TOKEN only reaches the plan and publish jobs.
+      # runs here. The release bot's secrets only reach the plan and publish jobs.
     steps:
       - uses: actions/checkout@v4
         with:
@@ -168,18 +168,28 @@ jobs:
     needs: release
     runs-on: ubuntu-latest
     environment: production
+    timeout-minutes: 20
     permissions:
-      contents: write   # push the release/* branch (main is protected)
+      contents: read    # pushing and merging use the release bot's token
     steps:
       - uses: actions/checkout@v4
         with:
           ref: main
           persist-credentials: false
 
+      # Short-lived (1 hour) token for "LDM Release Bot." - a GitHub App
+      # installed only on this repo, with Contents + Pull requests write, on
+      # the main ruleset's bypass list. No personal token involved.
+      - name: Get release bot token
+        id: bot
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ secrets.RELEASE_APP_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+
       - name: Open and merge version-bump PR
         env:
-          GH_TOKEN: ${{ secrets.RELEASE_TOKEN }}
-          PUSH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ steps.bot.outputs.token }}
           REPO: ${{ github.repository }}
           VERSION: ${{ needs.release.outputs.version }}
           OLD_VERSION: ${{ needs.release.outputs.old_version }}
@@ -204,12 +214,27 @@ jobs:
           BRANCH="release/v${VERSION}"
           $G checkout -b "$BRANCH"
           $G commit -am "chore: bump version to ${VERSION}"
-          REMOTE="https://x-access-token:${PUSH_TOKEN}@github.com/${REPO}.git"
+          REMOTE="https://x-access-token:${GH_TOKEN}@github.com/${REPO}.git"
           $G push "$REMOTE" --delete "$BRANCH" 2>/dev/null || true
           $G push "$REMOTE" "$BRANCH"
           PR_URL=$(gh pr create --repo "$REPO" --base main --head "$BRANCH" \
             --title "chore: release v${VERSION}" \
             --body "Automated release PR — bumps version from ${OLD_VERSION} to ${VERSION}.")
-          echo "Merging $PR_URL"
+
+          # main requires the "test" check (classic branch protection, no
+          # bypass). The bot's PR triggers CI, so wait for it to pass first.
+          echo "Waiting for CI on $PR_URL"
+          for i in $(seq 1 30); do   # checks can take a few seconds to appear
+            N=$(gh pr checks "$PR_URL" --repo "$REPO" --required --json name --jq length 2>/dev/null || echo 0)
+            [ "$N" != "0" ] && break
+            sleep 10
+          done
+          if ! gh pr checks "$PR_URL" --repo "$REPO" --required --watch --interval 15; then
+            echo "::error::CI failed on the version-bump PR; not merging. The build is already on Drive; fix and merge $PR_URL by hand."
+            exit 1
+          fi
+
+          # Review requirement is bypassed by the bot (ruleset bypass list).
+          echo "CI passed; merging $PR_URL"
           gh pr merge "$PR_URL" --repo "$REPO" --merge --admin --delete-branch
           echo "Released v${VERSION}"
