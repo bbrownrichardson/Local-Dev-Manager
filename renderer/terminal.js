@@ -1,7 +1,7 @@
 // ── Terminal (xterm.js) -- Multi-tab ───────────────────────────────
 (function () {
   const S = App.state;
-  const { showCtxMenu } = App.utils;
+  const { showCtxMenu, esc } = App.utils;
 
   const terminalThemes = {
     dark: {
@@ -37,8 +37,8 @@
 
   function applyTerminalTheme() {
     const theme = getTerminalTheme();
-    Object.values(S.activeTerminals).forEach(({ term, _mounted }) => {
-      if (term && _mounted) term.options.theme = theme;
+    Object.values(S.activeTerminals).forEach(({ term }) => {
+      if (term) term.options.theme = theme;
     });
     document.querySelectorAll('.terminal-container').forEach(el => {
       el.style.background = theme.background;
@@ -48,12 +48,21 @@
   }
 
   function applyTerminalFontSize() {
-    Object.values(S.activeTerminals).forEach(({ term, fitAddon, _mounted }) => {
-      if (term && _mounted) {
-        term.options.fontSize = S.terminalFontSize;
-        try { fitAddon.fit(); } catch (_) {}
+    Object.values(S.activeTerminals).forEach((entry) => {
+      if (entry.term) {
+        entry.term.options.fontSize = S.terminalFontSize;
+        fitIfVisible(entry);
       }
     });
+  }
+
+  // Open a link clicked in a terminal in the default browser, honouring the
+  // "Terminal links" setting ('cmd' = Cmd/Ctrl+click, 'click' = plain click).
+  function openTerminalLink(e, url) {
+    const needsModifier = S.terminalLinkClick !== 'click';
+    if (needsModifier && !(e && (e.metaKey || e.ctrlKey))) return;
+    if (!/^https?:\/\//i.test(url)) return;
+    window.api.openUrl(url);
   }
 
   function makeTerminalInstance() {
@@ -63,6 +72,9 @@
       fontFamily: "'SF Mono', Monaco, 'Cascadia Code', monospace",
       theme: getTerminalTheme(),
       allowProposedApi: true,
+      // OSC 8 hyperlinks (Claude Code etc.). Without this, xterm shows a
+      // confirm() and calls window.open(), i.e. an in-app mini window.
+      linkHandler: { activate: openTerminalLink, allowNonHttpProtocols: false },
     });
   }
 
@@ -74,29 +86,47 @@
     return S.projectTerminalTabs[projectId];
   }
 
+  function tabDisplayName(t, i) {
+    if (t.name) return t.name;
+    if (t.aiKey) return t.aiLabel || t.aiKey;
+    return String(i + 1);
+  }
+
   function renderTerminalTabsBar(project) {
     const bar = document.getElementById('terminal-tabs-bar');
     if (!bar) return;
     const state = ensureProjectTabs(project.id);
-    const canAdd = state.tabs.length < S.MAX_TERMINALS;
     bar.innerHTML = state.tabs.map((t, i) => {
       var isAi = t.aiKey;
       var aiTool = isAi ? App.aiTools[t.aiKey] : null;
       var logo = isAi ? (aiTool ? aiTool.logo : '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="12" cy="12" r="9"/><path d="M12 8v4l2.5 2.5"/></svg>') : '';
-      var tabLabel = isAi ? '<span class="term-tab-ai-logo">' + logo + '</span><span>' + (t.aiLabel || t.aiKey) + '</span>' : '<span>' + (i + 1) + '</span>';
-      return '<button class="term-tab ' + (t.id === state.activeTab ? 'active' : '') + (isAi ? ' term-tab-ai' : '') + '" data-tid="' + t.id + '">' +
-        tabLabel + (state.tabs.length > 1 ? '<span class="term-tab-close" data-tid="' + t.id + '">&times;</span>' : '') +
+      var tabLabel = (isAi ? '<span class="term-tab-ai-logo">' + logo + '</span>' : '') +
+        '<span class="term-tab-label">' + esc(tabDisplayName(t, i)) + '</span>';
+      return '<button class="term-tab ' + (t.id === state.activeTab ? 'active' : '') + (isAi ? ' term-tab-ai' : '') + '" data-tid="' + esc(t.id) + '" title="Double-click to rename">' +
+        tabLabel + (state.tabs.length > 1 ? '<span class="term-tab-close" data-tid="' + esc(t.id) + '">&times;</span>' : '') +
       '</button>';
-    }).join('') + (canAdd ? '<button class="term-tab term-tab-add" id="btn-add-term">+</button>' : '');
+    }).join('') + '<button class="term-tab term-tab-add" id="btn-add-term" title="New terminal (Cmd+T)">+</button>';
 
     bar.querySelectorAll('.term-tab:not(.term-tab-add)').forEach(btn => {
+      const tid = btn.dataset.tid;
       btn.addEventListener('click', (e) => {
         if (e.target.classList.contains('term-tab-close')) return;
-        const tid = btn.dataset.tid;
-        if (tid !== state.activeTab) {
-          state.activeTab = tid;
-          switchToTerminal(project, tid);
-        }
+        if (btn.querySelector('.term-tab-rename')) return;
+        if (tid !== state.activeTab) switchToTerminal(project, tid);
+      });
+      btn.addEventListener('dblclick', (e) => {
+        if (e.target.classList.contains('term-tab-close')) return;
+        startRenameTab(project, tid);
+      });
+      btn.addEventListener('contextmenu', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        const tab = state.tabs.find(t => t.id === tid);
+        showCtxMenu(e.clientX, e.clientY, [
+          { label: 'Rename…', action: () => startRenameTab(project, tid) },
+          ...(tab && tab.name ? [{ label: 'Reset Name', action: () => { delete tab.name; renderTerminalTabsBar(project); } }] : []),
+          ...(state.tabs.length > 1 ? ['---', { label: 'Close', action: () => closeTerminalTab(project, tid) }] : []),
+        ]);
       });
     });
 
@@ -109,11 +139,57 @@
 
     const addBtn = document.getElementById('btn-add-term');
     if (addBtn) addBtn.addEventListener('click', () => addTerminalTab(project));
+
+    const activeBtn = bar.querySelector('.term-tab.active');
+    if (activeBtn) activeBtn.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  }
+
+  // Inline rename: swap the tab's label for an input. Enter/blur saves,
+  // Escape cancels, an empty name resets to the default label.
+  function startRenameTab(project, terminalId) {
+    const bar = document.getElementById('terminal-tabs-bar');
+    if (!bar) return;
+    const state = ensureProjectTabs(project.id);
+    const idx = state.tabs.findIndex(t => t.id === terminalId);
+    if (idx === -1) return;
+    const tab = state.tabs[idx];
+    const btn = Array.from(bar.querySelectorAll('.term-tab')).find(b => b.dataset.tid === terminalId);
+    const labelEl = btn && btn.querySelector('.term-tab-label');
+    if (!labelEl) return;
+
+    const input = document.createElement('input');
+    input.className = 'term-tab-rename';
+    input.value = tabDisplayName(tab, idx);
+    input.maxLength = 40;
+    input.spellcheck = false;
+    labelEl.replaceWith(input);
+    input.focus();
+    input.select();
+
+    let done = false;
+    const finish = (save) => {
+      if (done) return;
+      done = true;
+      if (save) {
+        const v = input.value.trim();
+        if (v) tab.name = v; else delete tab.name;
+      }
+      renderTerminalTabsBar(project);
+      const entry = S.activeTerminals[state.activeTab];
+      if (entry && entry.term) entry.term.focus();
+    };
+    input.addEventListener('keydown', (e) => {
+      e.stopPropagation();
+      if (e.key === 'Enter') { e.preventDefault(); finish(true); }
+      if (e.key === 'Escape') { e.preventDefault(); finish(false); }
+    });
+    input.addEventListener('blur', () => finish(true));
+    input.addEventListener('click', (e) => e.stopPropagation());
+    input.addEventListener('dblclick', (e) => e.stopPropagation());
   }
 
   async function addTerminalTab(project, opts) {
     const state = ensureProjectTabs(project.id);
-    if (state.tabs.length >= S.MAX_TERMINALS) return null;
     const newId = project.id + ':' + state.nextIdx;
     const tab = { id: newId, label: '' + (state.nextIdx + 1) };
     if (opts && opts.aiKey) {
@@ -136,23 +212,30 @@
     return newId;
   }
 
+  // Dispose the renderer-side xterm for a terminal (does not touch the pty).
+  function disposeTerminal(terminalId) {
+    const entry = S.activeTerminals[terminalId];
+    if (!entry) return;
+    if (entry.resizeObserver) entry.resizeObserver.disconnect();
+    try { entry.term.dispose(); } catch (_) {}
+    if (entry.el && entry.el.parentNode) entry.el.parentNode.removeChild(entry.el);
+    delete S.activeTerminals[terminalId];
+  }
+
   async function closeTerminalTab(project, terminalId) {
     const state = ensureProjectTabs(project.id);
     if (state.tabs.length <= 1) return;
 
     await window.api.destroyTerminal(terminalId);
-    if (S.activeTerminals[terminalId]) {
-      try { S.activeTerminals[terminalId].term.dispose(); } catch (_) {}
-      if (S.activeTerminals[terminalId].resizeObserver) S.activeTerminals[terminalId].resizeObserver.disconnect();
-      delete S.activeTerminals[terminalId];
-    }
+    disposeTerminal(terminalId);
 
+    const closedIdx = state.tabs.findIndex(t => t.id === terminalId);
     state.tabs = state.tabs.filter(t => t.id !== terminalId);
     if (state.activeTab === terminalId) {
-      state.activeTab = state.tabs[state.tabs.length - 1].id;
+      state.activeTab = state.tabs[Math.min(Math.max(closedIdx, 0), state.tabs.length - 1)].id;
     }
     renderTerminalTabsBar(project);
-    await switchToTerminal(project, state.activeTab);
+    await mountTerminal(project, state.activeTab);
   }
 
   async function switchToTerminal(project, terminalId) {
@@ -162,32 +245,34 @@
     await mountTerminal(project, terminalId);
   }
 
-  async function mountTerminal(project, terminalId) {
-    const container = document.getElementById('terminal-container');
-    if (!container) return;
+  function isActiveTerminal(projectId, terminalId) {
+    const state = S.projectTerminalTabs[projectId];
+    return S.selectedId === projectId && S.activeDetailTab === 'terminal' && state && state.activeTab === terminalId;
+  }
 
-    if (window.__xtermReady) await window.__xtermReady;
-    if (typeof Terminal === 'undefined') {
-      container.textContent = 'xterm.js not loaded. Run: npm install @xterm/xterm @xterm/addon-fit';
-      return;
+  function fitIfVisible(entry) {
+    if (!entry || !entry.el || !entry.el.isConnected || entry.el.offsetParent === null) return;
+    try { entry.fitAddon.fit(); } catch (_) {}
+  }
+
+  // Put an existing terminal's element into the (possibly freshly rendered)
+  // container, hiding any siblings. The xterm instance itself is never torn
+  // down on tab/project switches, so its screen and scrollback stay intact
+  // and it keeps receiving output while hidden.
+  function attachTerminal(entry, container) {
+    // Detach other terminals' hosts and any placeholder text. Detached hosts
+    // keep their xterm alive and are re-attached when their tab is shown.
+    for (const child of Array.from(container.children)) {
+      if (child !== entry.el) container.removeChild(child);
     }
+    if (entry.el.parentNode !== container) container.appendChild(entry.el);
+    entry.attached = true;
+    fitIfVisible(entry);
+    try { entry.term.refresh(0, entry.term.rows - 1); } catch (_) {}
+    entry.term.focus();
+  }
 
-    for (const [tid, entry] of Object.entries(S.activeTerminals)) {
-      if (entry._mounted) {
-        try { entry.term.dispose(); } catch (_) {}
-        if (entry.resizeObserver) entry.resizeObserver.disconnect();
-        entry._mounted = false;
-      }
-    }
-
-    container.innerHTML = '';
-
-    const existing = S.activeTerminals[terminalId];
-    if (existing) {
-      try { existing.term.dispose(); } catch (_) {}
-      if (existing.resizeObserver) existing.resizeObserver.disconnect();
-    }
-
+  async function createTerminalEntry(project, terminalId, container) {
     const term = makeTerminalInstance();
     const fitAddon = new FitAddon.FitAddon();
     term.loadAddon(fitAddon);
@@ -200,8 +285,16 @@
       } catch (_) {}
     }
 
-    term.open(container);
-    requestAnimationFrame(() => { fitAddon.fit(); term.focus(); });
+    // Each terminal gets its own host element. Listeners live on that element,
+    // so they belong to exactly one terminal and go away with it.
+    const el = document.createElement('div');
+    el.className = 'term-host';
+    el.dataset.tid = terminalId;
+    for (const child of Array.from(container.children)) container.removeChild(child);
+    container.appendChild(el);
+
+    term.open(el);
+    try { fitAddon.fit(); } catch (_) {}
 
     let searchAddon = null;
     if (typeof SearchAddon !== 'undefined') {
@@ -213,15 +306,13 @@
 
     if (typeof WebLinksAddon !== 'undefined') {
       try {
-        const webLinks = new WebLinksAddon.WebLinksAddon((e, url) => {
-          if (e.metaKey || e.ctrlKey) window.api.openUrl(url);
-        });
+        const webLinks = new WebLinksAddon.WebLinksAddon(openTerminalLink);
         term.loadAddon(webLinks);
       } catch (_) {}
     }
 
-    container.addEventListener('dragover', (e) => { e.preventDefault(); e.dataTransfer.dropEffect = 'copy'; });
-    container.addEventListener('drop', (e) => {
+    el.addEventListener('dragover', (e) => { e.preventDefault(); e.dataTransfer.dropEffect = 'copy'; });
+    el.addEventListener('drop', (e) => {
       e.preventDefault();
       const files = Array.from(e.dataTransfer.files);
       if (!files.length) return;
@@ -233,7 +324,7 @@
       term.focus();
     });
 
-    container.addEventListener('contextmenu', (e) => {
+    el.addEventListener('contextmenu', (e) => {
       e.preventDefault();
       const selected = term.getSelection();
       showCtxMenu(e.clientX, e.clientY, [
@@ -241,24 +332,13 @@
         { label: 'Paste', action: async () => {
           try {
             const t = await navigator.clipboard.readText();
-            if (t) { window.api.writeTerminal(terminalId, t); term.focus(); }
+            if (t) { term.paste(t); term.focus(); }
           } catch (_) {}
         }},
         '---',
         { label: 'Clear', action: () => term.clear() },
       ]);
     });
-
-    const result = await window.api.createTerminal(terminalId, project.id, project.path);
-    if (result && result.error) {
-      term.writeln('\r\n\x1b[31m' + result.error + '\x1b[0m');
-      S.activeTerminals[terminalId] = { term, fitAddon, searchAddon, projectId: project.id, _mounted: true };
-      return;
-    }
-
-    if (result && result.alreadyRunning && result.buffer) {
-      term.write(result.buffer);
-    }
 
     term.attachCustomKeyEventHandler((e) => {
       if (e.type !== 'keydown') return true;
@@ -283,16 +363,70 @@
     });
     term.onData((data) => { window.api.writeTerminal(terminalId, data); });
     term.onResize(({ cols, rows }) => { window.api.resizeTerminal(terminalId, cols, rows); });
-    window.api.resizeTerminal(terminalId, term.cols, term.rows);
 
-    const resizeObserver = new ResizeObserver(() => {
-      if (S.activeDetailTab === 'terminal' && S.activeTerminals[terminalId] && S.activeTerminals[terminalId]._mounted) {
-        try { fitAddon.fit(); } catch (_) {}
+    const entry = { term, fitAddon, searchAddon, el, projectId: project.id, attached: true };
+    entry.resizeObserver = new ResizeObserver(() => fitIfVisible(entry));
+    entry.resizeObserver.observe(el);
+    S.activeTerminals[terminalId] = entry;
+
+    const result = await window.api.createTerminal(terminalId, project.id, project.path);
+    if (result && result.error) {
+      term.writeln('\r\n\x1b[31m' + result.error + '\x1b[0m');
+      return entry;
+    }
+
+    // Sync pty size to xterm BEFORE replaying buffer so any new output
+    // (and any redraw triggered below) is generated at the right grid.
+    try { window.api.resizeTerminal(terminalId, term.cols, term.rows); } catch (_) {}
+
+    // Only reached when the pty outlived the renderer's xterm (e.g. a window
+    // reload). Replay the rolling buffer, then nudge the pty size so a running
+    // TUI repaints over whatever partial frame the buffer started with.
+    if (result && result.alreadyRunning && result.buffer) {
+      term.write(result.buffer);
+      const cols = term.cols;
+      const rows = term.rows;
+      if (rows > 1) {
+        setTimeout(() => {
+          try { window.api.resizeTerminal(terminalId, cols, rows - 1); } catch (_) {}
+          setTimeout(() => {
+            try { window.api.resizeTerminal(terminalId, cols, rows); } catch (_) {}
+          }, 100);
+        }, 50);
       }
-    });
-    resizeObserver.observe(container);
+    }
+    return entry;
+  }
 
-    S.activeTerminals[terminalId] = { term, fitAddon, searchAddon, resizeObserver, projectId: project.id, _mounted: true };
+  const pendingCreates = {}; // terminalId -> Promise, so concurrent mounts don't create twice
+
+  async function mountTerminal(project, terminalId) {
+    const container = document.getElementById('terminal-container');
+    if (!container) return;
+
+    if (window.__xtermReady) await window.__xtermReady;
+    if (typeof Terminal === 'undefined') {
+      container.textContent = 'xterm.js not loaded. Run: npm install @xterm/xterm @xterm/addon-fit';
+      return;
+    }
+
+    const existing = S.activeTerminals[terminalId];
+    if (existing) {
+      // The user may have switched elsewhere while we awaited.
+      if (!isActiveTerminal(project.id, terminalId)) return;
+      const c = document.getElementById('terminal-container');
+      if (c) attachTerminal(existing, c);
+      return;
+    }
+
+    if (!pendingCreates[terminalId]) {
+      pendingCreates[terminalId] = createTerminalEntry(project, terminalId, container)
+        .finally(() => { delete pendingCreates[terminalId]; });
+    }
+    const entry = await pendingCreates[terminalId];
+    if (!entry || !isActiveTerminal(project.id, terminalId)) return;
+    const c = document.getElementById('terminal-container');
+    if (c) attachTerminal(entry, c);
   }
 
   async function initTerminal(project) {
@@ -385,7 +519,7 @@
 
   App.terminal = {
     initTerminal, mountTerminal, addTerminalTab, closeTerminalTab, switchToTerminal,
-    ensureProjectTabs, renderTerminalTabsBar,
+    ensureProjectTabs, renderTerminalTabsBar, disposeTerminal, startRenameTab,
     applyTerminalFontSize, applyTerminalTheme, resolveTerminalTheme, getTerminalTheme,
     openTerminalSearch, closeTerminalSearch, doTerminalSearch,
     makeTerminalInstance, getActiveSearchAddon,

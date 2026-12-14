@@ -89,12 +89,19 @@
   }
 
   async function checkPortConflicts() {
+    // Main returns { port: [{ id, name }, ...] } for ports shared by 2+ projects.
     var conflicts = await window.api.detectPortConflicts(S.projects);
-    if (!conflicts || conflicts.length === 0) return;
-    var proj = S.projects.find(function (p) { return p.id === S.selectedId; });
-    if (!proj) return;
-    var relevant = conflicts.filter(function (c) { return c.projectId === S.selectedId; });
+    if (!conflicts || typeof conflicts !== 'object') return;
+    var relevant = [];
+    Object.keys(conflicts).forEach(function (port) {
+      var list = conflicts[port] || [];
+      if (!list.some(function (x) { return x.id === S.selectedId; })) return;
+      var others = list.filter(function (x) { return x.id !== S.selectedId; }).map(function (x) { return x.name; });
+      relevant.push({ port: port, conflictsWith: others.join(', ') });
+    });
     if (relevant.length === 0) return;
+    var old = document.querySelector('.port-conflict-warning');
+    if (old) old.remove();
     var meta = document.getElementById('detail-meta');
     if (!meta) return;
     var html = '<div class="port-conflict-warning">';
@@ -107,6 +114,60 @@
     meta.insertAdjacentHTML('afterend', html);
   }
 
+  // ── Port-in-use banner ──────────────────────────────────────────
+  // Shows who is holding a stopped project's port, with buttons to kill it
+  // (and optionally start the project right after). Returns true if busy.
+  async function checkProjectPortBusy(p, opts) {
+    opts = opts || {};
+    var existing = document.getElementById('port-busy-banner');
+    var info = await window.api.checkProjectPort(p);
+    if (S.selectedId !== p.id) return !!info;
+    existing = document.getElementById('port-busy-banner');
+    if (existing) existing.remove();
+    if (!info) return false;
+
+    var meta = document.getElementById('detail-meta');
+    if (!meta) return true;
+    var h = info.holders[0];
+    var cmd = h.command || 'unknown process';
+    var more = info.holders.length > 1 ? ' (+' + (info.holders.length - 1) + ' more)' : '';
+    var html = '<div class="port-busy-banner' + (opts.attempted ? ' attempted' : '') + '" id="port-busy-banner">' +
+      '<div class="port-busy-text">' +
+        '<div><strong>Port ' + esc(String(info.port)) + ' is already in use</strong>' +
+          (info.leftover ? ' &mdash; looks like a leftover from a previous run of this project' : '') +
+          (opts.attempted ? '. Free it before starting.' : '') + '</div>' +
+        '<code title="' + esc(cmd) + '">PID ' + esc(String(h.pid)) + more + ' &middot; ' + esc(cmd) + '</code>' +
+      '</div>' +
+      '<div class="port-busy-actions">' +
+        '<button class="btn" id="btn-port-kill">Kill process</button>' +
+        '<button class="btn btn-start" id="btn-port-kill-start">Kill &amp; Start</button>' +
+        '<button class="port-busy-dismiss" id="btn-port-dismiss" title="Dismiss">&times;</button>' +
+      '</div>' +
+    '</div>';
+    meta.insertAdjacentHTML('afterend', html);
+
+    var banner = document.getElementById('port-busy-banner');
+    var setBusy = function (msg) {
+      banner.querySelectorAll('button').forEach(function (b) { b.disabled = true; });
+      banner.querySelector('.port-busy-text div').textContent = msg;
+    };
+    var free = async function (thenStart) {
+      setBusy('Stopping PID ' + h.pid + '…');
+      var res = await window.api.freeProjectPort(p);
+      if (res && res.error) {
+        banner.querySelectorAll('button').forEach(function (b) { b.disabled = false; });
+        banner.querySelector('.port-busy-text div').textContent = res.error;
+        return;
+      }
+      banner.remove();
+      if (thenStart) { S.logBuffers[p.id] = []; await window.api.startProject(p); }
+    };
+    document.getElementById('btn-port-kill').addEventListener('click', function () { free(false); });
+    document.getElementById('btn-port-kill-start').addEventListener('click', function () { free(true); });
+    document.getElementById('btn-port-dismiss').addEventListener('click', function () { banner.remove(); });
+    return true;
+  }
+
   // ── IPC listener ────────────────────────────────────────────────
   window.api.onTunnelStatus(function (data) {
     if (data.projectId === S.selectedId) {
@@ -114,5 +175,5 @@
     }
   });
 
-  App.ports = { renderPortsPanel: renderPortsPanel, updateTunnelUI: updateTunnelUI, checkPortConflicts: checkPortConflicts };
+  App.ports = { renderPortsPanel: renderPortsPanel, updateTunnelUI: updateTunnelUI, checkPortConflicts: checkPortConflicts, checkProjectPortBusy: checkProjectPortBusy };
 })();

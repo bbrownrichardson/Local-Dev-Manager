@@ -161,12 +161,10 @@
     }
     if (S.activeTerminals) {
       Object.keys(S.activeTerminals).forEach(function (key) {
-        if (key.startsWith(id)) {
-          var at = S.activeTerminals[key];
-          if (at && at.term) at.term.dispose();
-          delete S.activeTerminals[key];
-        }
+        if (key.startsWith(id + ':')) App.terminal.disposeTerminal(key);
       });
+      delete S.projectTerminalTabs[id];
+      window.api.destroyProjectTerminals(id);
     }
     delete S.statuses[id];
     delete S.logBuffers[id];
