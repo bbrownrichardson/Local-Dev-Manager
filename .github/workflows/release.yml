@@ -36,19 +36,17 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  release:
-    runs-on: macos-latest
+  # Decides whether to release. Runs no project code, so it alone may check
+  # that RELEASE_TOKEN exists (fail before building anything if it's missing).
+  plan:
+    runs-on: ubuntu-latest
     environment: production
     permissions:
-      contents: write
-      pull-requests: write
-    env:
-      GDRIVE_FOLDER_ID: ${{ secrets.GDRIVE_FOLDER_ID }}
-      RCLONE_REMOTE: gdrive
-      UPDATE_MANIFEST_ID: ${{ secrets.UPDATE_MANIFEST_ID }}
-      # No GH_TOKEN / admin token at job level: npm install/test/build steps
-      # must never see it (a compromised dependency could read it). Only the
-      # final step, which runs no npm code, gets RELEASE_TOKEN.
+      contents: read
+      pull-requests: read
+    outputs:
+      release: ${{ steps.plan.outputs.release }}
+      bump: ${{ steps.plan.outputs.bump }}
     steps:
       - name: Decide whether to release, and how big a bump
         id: plan
@@ -98,8 +96,26 @@ jobs:
           echo "release=true" >> "$GITHUB_OUTPUT"
           echo "bump=$BUMP" >> "$GITHUB_OUTPUT"
 
+
+  release:
+    needs: plan
+    if: needs.plan.outputs.release == 'true'
+    runs-on: macos-latest
+    environment: production
+    # Build job runs npm code: read-only token, no push/admin credentials.
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.build.outputs.version }}
+      old_version: ${{ steps.build.outputs.old_version }}
+    env:
+      GDRIVE_FOLDER_ID: ${{ secrets.GDRIVE_FOLDER_ID }}
+      RCLONE_REMOTE: gdrive
+      UPDATE_MANIFEST_ID: ${{ secrets.UPDATE_MANIFEST_ID }}
+      # No GitHub write/admin token in this job: npm install/test/build code
+      # runs here. RELEASE_TOKEN only reaches the plan and publish jobs.
+    steps:
       - uses: actions/checkout@v4
-        if: steps.plan.outputs.release == 'true'
         with:
           ref: main
           fetch-depth: 0
@@ -108,29 +124,23 @@ jobs:
           persist-credentials: false
 
       - uses: actions/setup-node@v4
-        if: steps.plan.outputs.release == 'true'
         with:
           node-version: 20
           cache: npm
 
       - name: Install Python setuptools (needed by node-gyp)
-        if: steps.plan.outputs.release == 'true'
         run: pip3 install --break-system-packages setuptools
 
       - name: Install dependencies
-        if: steps.plan.outputs.release == 'true'
         run: npm ci
 
       - name: Run tests
-        if: steps.plan.outputs.release == 'true'
         run: npm test
 
       - name: Install rclone
-        if: steps.plan.outputs.release == 'true'
         run: brew install rclone
 
       - name: Configure rclone
-        if: steps.plan.outputs.release == 'true'
         run: |
           mkdir -p ~/.config/rclone
           cat > ~/.config/rclone/rclone.conf <<EOF
@@ -140,39 +150,64 @@ jobs:
           EOF
 
       - name: Configure git
-        if: steps.plan.outputs.release == 'true'
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
 
       - name: Build and upload release
         id: build
-        if: steps.plan.outputs.release == 'true'
         env:
           CI_DEFER_PR: "1"
-        run: bash scripts/release.sh ${{ steps.plan.outputs.bump }}
+        run: bash scripts/release.sh ${{ needs.plan.outputs.bump }}
 
-      # Runs only git + gh (no npm). Pushes the version-bump branch and merges
-      # it past main's review/status rules with the admin token: a bot-opened
-      # PR can never get the required review, and CI never runs on it. Tests
-      # already passed above. The merge back into main is recognised by the
-      # plan step and doesn't start another release.
+  # Publishes the version bump. Separate job on a fresh runner: it never touches
+  # the npm-built workspace or its .git (hooks, config, commits), and only takes
+  # two version strings from the build job, which it validates. It recreates
+  # the bump itself and refuses to push anything but the version change.
+  publish:
+    needs: release
+    runs-on: ubuntu-latest
+    environment: production
+    permissions:
+      contents: write   # push the release/* branch (main is protected)
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          persist-credentials: false
+
       - name: Open and merge version-bump PR
-        if: steps.plan.outputs.release == 'true'
         env:
           GH_TOKEN: ${{ secrets.RELEASE_TOKEN }}
           PUSH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
-          VERSION: ${{ steps.build.outputs.version }}
-          OLD_VERSION: ${{ steps.build.outputs.old_version }}
-          BRANCH: ${{ steps.build.outputs.branch }}
-          BASE: ${{ steps.build.outputs.base }}
+          VERSION: ${{ needs.release.outputs.version }}
+          OLD_VERSION: ${{ needs.release.outputs.old_version }}
         run: |
           set -euo pipefail
+          SEMVER='^[0-9]+\.[0-9]+\.[0-9]+$'
+          [[ "$VERSION" =~ $SEMVER && "$OLD_VERSION" =~ $SEMVER ]] || { echo "::error::Bad version from build: '$VERSION' / '$OLD_VERSION'"; exit 1; }
+          CURRENT=$(jq -r .version package.json)
+          [ "$CURRENT" = "$OLD_VERSION" ] || { echo "::error::main is at $CURRENT, build bumped from $OLD_VERSION"; exit 1; }
+
+          # Recreate the bump with jq only (no npm, no package scripts).
+          jq --arg v "$VERSION" '.version = $v' package.json > p.tmp && mv p.tmp package.json
+          jq --arg v "$VERSION" '.version = $v | .packages[""].version = $v' package-lock.json > l.tmp && mv l.tmp package-lock.json
+
+          # Only the version fields of these two files may change.
+          FILES=$(git diff --name-only | LC_ALL=C sort | tr '\n' ' ')
+          OTHER=$(git diff -U0 | grep -E '^[+-][^+-]' | grep -vcE '^[+-] *"version": "[0-9.]+",$' || true)
+          [ "$FILES" = "package-lock.json package.json " ] && [ "$OTHER" = "0" ] \
+            || { echo "::error::Unexpected diff (files: $FILES; non-version lines: $OTHER)"; git diff; exit 1; }
+
+          G="git -c core.hooksPath=/dev/null -c user.name=github-actions[bot] -c user.email=github-actions[bot]@users.noreply.github.com"
+          BRANCH="release/v${VERSION}"
+          $G checkout -b "$BRANCH"
+          $G commit -am "chore: bump version to ${VERSION}"
           REMOTE="https://x-access-token:${PUSH_TOKEN}@github.com/${REPO}.git"
-          git push "$REMOTE" --delete "$BRANCH" 2>/dev/null || true
-          git push "$REMOTE" "$BRANCH"
-          PR_URL=$(gh pr create --repo "$REPO" --base "$BASE" --head "$BRANCH" \
+          $G push "$REMOTE" --delete "$BRANCH" 2>/dev/null || true
+          $G push "$REMOTE" "$BRANCH"
+          PR_URL=$(gh pr create --repo "$REPO" --base main --head "$BRANCH" \
             --title "chore: release v${VERSION}" \
             --body "Automated release PR — bumps version from ${OLD_VERSION} to ${VERSION}.")
           echo "Merging $PR_URL"

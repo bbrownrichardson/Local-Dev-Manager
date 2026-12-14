@@ -149,16 +149,14 @@ git checkout -b "$RELEASE_BRANCH"
 git add package.json package-lock.json
 git commit -m "chore: bump version to ${NEW_VERSION}"
 
-# In CI the build step holds no push/admin credentials: hand the branch to the
-# workflow's final step, which pushes it and opens + merges the PR.
+# In CI the build job holds no push/admin credentials: report the versions and
+# stop. A separate publish job recreates and merges the bump on a clean runner.
 if [ "${CI_DEFER_PR:-}" = "1" ]; then
   {
     echo "version=${NEW_VERSION}"
     echo "old_version=${OLD_VERSION}"
-    echo "branch=${RELEASE_BRANCH}"
-    echo "base=${MAIN_BRANCH}"
   } >> "${GITHUB_OUTPUT:?GITHUB_OUTPUT not set}"
-  echo "Built and uploaded v${NEW_VERSION}; version-bump PR is handled by the next workflow step."
+  echo "Built and uploaded v${NEW_VERSION}; the publish job merges the version bump."
   exit 0
 fi
 
