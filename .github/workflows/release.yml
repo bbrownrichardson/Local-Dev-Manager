@@ -1,6 +1,23 @@
 name: Release
 
+# Releases automatically whenever something is merged into main.
+#   Bump size comes from the merged PR:
+#     label "major" | "BREAKING" in title | "type!:" title  -> major
+#     label "minor" | "feat:" title                          -> minor
+#     anything else                                          -> patch
+#   Label a PR "no-release" to merge without shipping.
+#   Merges that only touch docs/CI/tests don't release (paths-ignore).
+# "Run workflow" stays available as a manual fallback.
+
 on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - '**/*.md'
+      - 'docs/**'
+      - '.github/**'
+      - 'tests/**'
+      - '.claude/**'
   workflow_dispatch:
     inputs:
       bump:
@@ -13,20 +30,98 @@ on:
           - minor
           - major
 
+# One release at a time; a merge that lands mid-release waits its turn.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
 jobs:
-  release:
-    runs-on: macos-latest
+  # Decides whether to release. Runs no project code, so it alone may check
+  # that the release bot's secrets exist (fail before building if missing).
+  plan:
+    runs-on: ubuntu-latest
     environment: production
     permissions:
-      contents: write
-      pull-requests: write
+      contents: read
+      pull-requests: read
+    outputs:
+      release: ${{ steps.plan.outputs.release }}
+      bump: ${{ steps.plan.outputs.bump }}
+    steps:
+      - name: Decide whether to release, and how big a bump
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}   # read-only lookup of the merged PR
+          HAS_RELEASE_TOKEN: ${{ secrets.RELEASE_APP_ID != '' && secrets.RELEASE_APP_PRIVATE_KEY != '' }}
+          EVENT: ${{ github.event_name }}
+          INPUT_BUMP: ${{ inputs.bump }}
+          SHA: ${{ github.sha }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if [ "$HAS_RELEASE_TOKEN" != "true" ]; then
+            echo "::error::RELEASE_APP_ID / RELEASE_APP_PRIVATE_KEY secrets are not set (production environment)."
+            exit 1
+          fi
+          if [ "$EVENT" = "workflow_dispatch" ]; then
+            echo "release=true" >> "$GITHUB_OUTPUT"
+            echo "bump=$INPUT_BUMP" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # Find the PR this push came from (merge commits map back to their PR).
+          PR=$(gh api "repos/$REPO/commits/$SHA/pulls" --jq '[.[] | select(.merged_at != null)][0] // empty')
+          [ -n "$PR" ] || PR='{}'   # direct push with no PR -> defaults (patch)
+          HEAD_REF=$(jq -r '.head.ref // ""' <<<"$PR")
+          TITLE=$(jq -r '.title // ""' <<<"$PR")
+          LABELS=$(jq -r '[.labels[]?.name] | join(",")' <<<"$PR")
+          echo "PR head: ${HEAD_REF:-<none>} | title: ${TITLE:-<none>} | labels: ${LABELS:-<none>}"
+
+          # Our own version-bump PR merging back must not start another release.
+          if [[ "$HEAD_REF" == release/* ]] || [[ "$TITLE" == "chore: release v"* ]]; then
+            echo "Version-bump merge; nothing to release."
+            echo "release=false" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          if [[ ",$LABELS," == *",no-release,"* ]]; then
+            echo "Labelled no-release; skipping."
+            echo "release=false" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+
+          BUMP=patch
+          if [[ ",$LABELS," == *",major,"* ]] || [[ "$TITLE" == *BREAKING* ]] || [[ "$TITLE" =~ ^[a-z]+(\([^\)]*\))?\!: ]]; then
+            BUMP=major
+          elif [[ ",$LABELS," == *",minor,"* ]] || [[ "$TITLE" =~ ^feat(\([^\)]*\))?: ]]; then
+            BUMP=minor
+          fi
+          echo "Bump: $BUMP"
+          echo "release=true" >> "$GITHUB_OUTPUT"
+          echo "bump=$BUMP" >> "$GITHUB_OUTPUT"
+
+
+  release:
+    needs: plan
+    if: needs.plan.outputs.release == 'true'
+    runs-on: macos-latest
+    environment: production
+    # Build job runs npm code: read-only token, no push/admin credentials.
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.build.outputs.version }}
+      old_version: ${{ steps.build.outputs.old_version }}
     env:
       GDRIVE_FOLDER_ID: ${{ secrets.GDRIVE_FOLDER_ID }}
       RCLONE_REMOTE: gdrive
       UPDATE_MANIFEST_ID: ${{ secrets.UPDATE_MANIFEST_ID }}
-      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      # No GitHub write/admin token in this job: npm install/test/build code
+      # runs here. The release bot's secrets only reach the plan and publish jobs.
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+          # Don't leave a write token in .git/config for npm scripts to find;
+          # the final step pushes with an explicitly passed token.
+          persist-credentials: false
 
       - uses: actions/setup-node@v4
         with:
@@ -38,6 +133,9 @@ jobs:
 
       - name: Install dependencies
         run: npm ci
+
+      - name: Run tests
+        run: npm test
 
       - name: Install rclone
         run: brew install rclone
@@ -56,5 +154,87 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
 
-      - name: Run release
-        run: bash scripts/release.sh ${{ inputs.bump }}
+      - name: Build and upload release
+        id: build
+        env:
+          CI_DEFER_PR: "1"
+        run: bash scripts/release.sh ${{ needs.plan.outputs.bump }}
+
+  # Publishes the version bump. Separate job on a fresh runner: it never touches
+  # the npm-built workspace or its .git (hooks, config, commits), and only takes
+  # two version strings from the build job, which it validates. It recreates
+  # the bump itself and refuses to push anything but the version change.
+  publish:
+    needs: release
+    runs-on: ubuntu-latest
+    environment: production
+    timeout-minutes: 20
+    permissions:
+      contents: read    # pushing and merging use the release bot's token
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          persist-credentials: false
+
+      # Short-lived (1 hour) token for "LDM Release Bot." - a GitHub App
+      # installed only on this repo, with Contents + Pull requests write, on
+      # the main ruleset's bypass list. No personal token involved.
+      - name: Get release bot token
+        id: bot
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ secrets.RELEASE_APP_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+
+      - name: Open and merge version-bump PR
+        env:
+          GH_TOKEN: ${{ steps.bot.outputs.token }}
+          REPO: ${{ github.repository }}
+          VERSION: ${{ needs.release.outputs.version }}
+          OLD_VERSION: ${{ needs.release.outputs.old_version }}
+        run: |
+          set -euo pipefail
+          SEMVER='^[0-9]+\.[0-9]+\.[0-9]+$'
+          [[ "$VERSION" =~ $SEMVER && "$OLD_VERSION" =~ $SEMVER ]] || { echo "::error::Bad version from build: '$VERSION' / '$OLD_VERSION'"; exit 1; }
+          CURRENT=$(jq -r .version package.json)
+          [ "$CURRENT" = "$OLD_VERSION" ] || { echo "::error::main is at $CURRENT, build bumped from $OLD_VERSION"; exit 1; }
+
+          # Recreate the bump with jq only (no npm, no package scripts).
+          jq --arg v "$VERSION" '.version = $v' package.json > p.tmp && mv p.tmp package.json
+          jq --arg v "$VERSION" '.version = $v | .packages[""].version = $v' package-lock.json > l.tmp && mv l.tmp package-lock.json
+
+          # Only the version fields of these two files may change.
+          FILES=$(git diff --name-only | LC_ALL=C sort | tr '\n' ' ')
+          OTHER=$(git diff -U0 | grep -E '^[+-][^+-]' | grep -vcE '^[+-] *"version": "[0-9.]+",$' || true)
+          [ "$FILES" = "package-lock.json package.json " ] && [ "$OTHER" = "0" ] \
+            || { echo "::error::Unexpected diff (files: $FILES; non-version lines: $OTHER)"; git diff; exit 1; }
+
+          G="git -c core.hooksPath=/dev/null -c user.name=github-actions[bot] -c user.email=github-actions[bot]@users.noreply.github.com"
+          BRANCH="release/v${VERSION}"
+          $G checkout -b "$BRANCH"
+          $G commit -am "chore: bump version to ${VERSION}"
+          REMOTE="https://x-access-token:${GH_TOKEN}@github.com/${REPO}.git"
+          $G push "$REMOTE" --delete "$BRANCH" 2>/dev/null || true
+          $G push "$REMOTE" "$BRANCH"
+          PR_URL=$(gh pr create --repo "$REPO" --base main --head "$BRANCH" \
+            --title "chore: release v${VERSION}" \
+            --body "Automated release PR — bumps version from ${OLD_VERSION} to ${VERSION}.")
+
+          # main requires the "test" check (classic branch protection, no
+          # bypass). The bot's PR triggers CI, so wait for it to pass first.
+          echo "Waiting for CI on $PR_URL"
+          for i in $(seq 1 30); do   # checks can take a few seconds to appear
+            N=$(gh pr checks "$PR_URL" --repo "$REPO" --required --json name --jq length 2>/dev/null || echo 0)
+            [ "$N" != "0" ] && break
+            sleep 10
+          done
+          if ! gh pr checks "$PR_URL" --repo "$REPO" --required --watch --interval 15; then
+            echo "::error::CI failed on the version-bump PR; not merging. The build is already on Drive; fix and merge $PR_URL by hand."
+            exit 1
+          fi
+
+          # Review requirement is bypassed by the bot (ruleset bypass list).
+          echo "CI passed; merging $PR_URL"
+          gh pr merge "$PR_URL" --repo "$REPO" --merge --admin --delete-branch
+          echo "Released v${VERSION}"

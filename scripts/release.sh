@@ -142,13 +142,26 @@ fi
 echo '{"manifestUrl":""}' > "$ROOT_DIR/src/update-config.json"
 echo "Reset update-config.json (manifest URL stays in .env only)"
 
-# Auto-commit version bump and create PR
+# Commit the version bump on a release branch
 RELEASE_BRANCH="release/v${NEW_VERSION}"
 git branch -D "$RELEASE_BRANCH" 2>/dev/null || true
-git push origin --delete "$RELEASE_BRANCH" 2>/dev/null || true
 git checkout -b "$RELEASE_BRANCH"
 git add package.json package-lock.json
 git commit -m "chore: bump version to ${NEW_VERSION}"
+
+# In CI the build job holds no push/admin credentials: report the versions and
+# stop. A separate publish job recreates and merges the bump on a clean runner.
+if [ "${CI_DEFER_PR:-}" = "1" ]; then
+  {
+    echo "version=${NEW_VERSION}"
+    echo "old_version=${OLD_VERSION}"
+  } >> "${GITHUB_OUTPUT:?GITHUB_OUTPUT not set}"
+  echo "Built and uploaded v${NEW_VERSION}; the publish job merges the version bump."
+  exit 0
+fi
+
+# Local run: push and open the PR (merge it yourself)
+git push origin --delete "$RELEASE_BRANCH" 2>/dev/null || true
 git push -u origin "$RELEASE_BRANCH"
 
 echo "Creating pull request..."
