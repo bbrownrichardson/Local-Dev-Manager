@@ -46,20 +46,22 @@ jobs:
       GDRIVE_FOLDER_ID: ${{ secrets.GDRIVE_FOLDER_ID }}
       RCLONE_REMOTE: gdrive
       UPDATE_MANIFEST_ID: ${{ secrets.UPDATE_MANIFEST_ID }}
-      # Admin token: opens the version-bump PR and merges it past branch rules.
-      GH_TOKEN: ${{ secrets.RELEASE_TOKEN }}
-      AUTO_MERGE: "1"
+      # No GH_TOKEN / admin token at job level: npm install/test/build steps
+      # must never see it (a compromised dependency could read it). Only the
+      # final step, which runs no npm code, gets RELEASE_TOKEN.
     steps:
       - name: Decide whether to release, and how big a bump
         id: plan
         env:
+          GH_TOKEN: ${{ github.token }}   # read-only lookup of the merged PR
+          HAS_RELEASE_TOKEN: ${{ secrets.RELEASE_TOKEN != '' }}
           EVENT: ${{ github.event_name }}
           INPUT_BUMP: ${{ inputs.bump }}
           SHA: ${{ github.sha }}
           REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          if [ -z "${GH_TOKEN}" ]; then
+          if [ "$HAS_RELEASE_TOKEN" != "true" ]; then
             echo "::error::RELEASE_TOKEN secret is not set (production environment)."
             exit 1
           fi
@@ -101,6 +103,9 @@ jobs:
         with:
           ref: main
           fetch-depth: 0
+          # Don't leave a write token in .git/config for npm scripts to find;
+          # the final step pushes with an explicitly passed token.
+          persist-credentials: false
 
       - uses: actions/setup-node@v4
         if: steps.plan.outputs.release == 'true'
@@ -140,6 +145,36 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
 
-      - name: Run release
+      - name: Build and upload release
+        id: build
         if: steps.plan.outputs.release == 'true'
+        env:
+          CI_DEFER_PR: "1"
         run: bash scripts/release.sh ${{ steps.plan.outputs.bump }}
+
+      # Runs only git + gh (no npm). Pushes the version-bump branch and merges
+      # it past main's review/status rules with the admin token: a bot-opened
+      # PR can never get the required review, and CI never runs on it. Tests
+      # already passed above. The merge back into main is recognised by the
+      # plan step and doesn't start another release.
+      - name: Open and merge version-bump PR
+        if: steps.plan.outputs.release == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.RELEASE_TOKEN }}
+          PUSH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          VERSION: ${{ steps.build.outputs.version }}
+          OLD_VERSION: ${{ steps.build.outputs.old_version }}
+          BRANCH: ${{ steps.build.outputs.branch }}
+          BASE: ${{ steps.build.outputs.base }}
+        run: |
+          set -euo pipefail
+          REMOTE="https://x-access-token:${PUSH_TOKEN}@github.com/${REPO}.git"
+          git push "$REMOTE" --delete "$BRANCH" 2>/dev/null || true
+          git push "$REMOTE" "$BRANCH"
+          PR_URL=$(gh pr create --repo "$REPO" --base "$BASE" --head "$BRANCH" \
+            --title "chore: release v${VERSION}" \
+            --body "Automated release PR — bumps version from ${OLD_VERSION} to ${VERSION}.")
+          echo "Merging $PR_URL"
+          gh pr merge "$PR_URL" --repo "$REPO" --merge --admin --delete-branch
+          echo "Released v${VERSION}"

@@ -142,13 +142,28 @@ fi
 echo '{"manifestUrl":""}' > "$ROOT_DIR/src/update-config.json"
 echo "Reset update-config.json (manifest URL stays in .env only)"
 
-# Auto-commit version bump and create PR
+# Commit the version bump on a release branch
 RELEASE_BRANCH="release/v${NEW_VERSION}"
 git branch -D "$RELEASE_BRANCH" 2>/dev/null || true
-git push origin --delete "$RELEASE_BRANCH" 2>/dev/null || true
 git checkout -b "$RELEASE_BRANCH"
 git add package.json package-lock.json
 git commit -m "chore: bump version to ${NEW_VERSION}"
+
+# In CI the build step holds no push/admin credentials: hand the branch to the
+# workflow's final step, which pushes it and opens + merges the PR.
+if [ "${CI_DEFER_PR:-}" = "1" ]; then
+  {
+    echo "version=${NEW_VERSION}"
+    echo "old_version=${OLD_VERSION}"
+    echo "branch=${RELEASE_BRANCH}"
+    echo "base=${MAIN_BRANCH}"
+  } >> "${GITHUB_OUTPUT:?GITHUB_OUTPUT not set}"
+  echo "Built and uploaded v${NEW_VERSION}; version-bump PR is handled by the next workflow step."
+  exit 0
+fi
+
+# Local run: push and open the PR (merge it yourself)
+git push origin --delete "$RELEASE_BRANCH" 2>/dev/null || true
 git push -u origin "$RELEASE_BRANCH"
 
 echo "Creating pull request..."
@@ -157,14 +172,6 @@ PR_URL=$(gh pr create \
   --body "Automated release PR — bumps version from ${OLD_VERSION} to ${NEW_VERSION}." \
   --base "$MAIN_BRANCH" \
   --head "$RELEASE_BRANCH")
-
-# In CI (AUTO_MERGE=1, GH_TOKEN = admin token) merge the bump right away.
-# Tests already ran in the release job; the admin bypass covers main's
-# review/status-check rules, which a bot-opened PR can never satisfy.
-if [ "${AUTO_MERGE:-}" = "1" ]; then
-  echo "Merging $PR_URL..."
-  gh pr merge "$PR_URL" --merge --admin --delete-branch
-fi
 
 echo ""
 echo "========================================="
