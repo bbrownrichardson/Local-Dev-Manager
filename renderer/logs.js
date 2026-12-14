@@ -75,7 +75,7 @@
       if (filter && entry.line.toLowerCase().indexOf(filter) === -1
         && entry.name.toLowerCase().indexOf(filter) === -1) continue;
       html += '<div class="unified-log-line">'
-        + '<span class="unified-log-project" style="color:' + esc(entry.color || '#888') + ';">'
+        + '<span class="unified-log-project" style="color:' + (App.utils.safeColor(entry.color) || '#888') + ';">'
         + esc(entry.name) + '</span> '
         + linkifyLog(esc(entry.line))
         + '</div>';

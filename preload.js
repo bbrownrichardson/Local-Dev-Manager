@@ -87,7 +87,7 @@ contextBridge.exposeInMainWorld('api', {
 
   // Auto-update
   checkForUpdate: () => ipcRenderer.invoke('check-for-update'),
-  installUpdate: (downloadUrl) => ipcRenderer.invoke('install-update', downloadUrl),
+  installUpdate: () => ipcRenderer.invoke('install-update'),
   relaunchApp: () => ipcRenderer.invoke('relaunch-app'),
   getAppVersion: () => ipcRenderer.invoke('get-app-version'),
   onUpdateProgress: (cb) => ipcRenderer.on('update-progress', (_e, data) => cb(data)),

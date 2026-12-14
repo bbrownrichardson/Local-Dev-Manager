@@ -64,7 +64,8 @@ if [ -z "$DMG" ]; then
   exit 1
 fi
 DMG_NAME=$(basename "$DMG")
-echo "Built: $DMG"
+DMG_SHA256=$(shasum -a 256 "$DMG" | cut -d' ' -f1)
+echo "Built: $DMG (sha256 $DMG_SHA256)"
 
 # Upload DMG to Google Drive
 echo "Uploading DMG to Google Drive..."
@@ -96,6 +97,7 @@ else
   "version": "${NEW_VERSION}",
   "downloadUrl": "${DOWNLOAD_URL}",
   "dmgName": "${DMG_NAME}",
+  "sha256": "${DMG_SHA256}",
   "releasedAt": "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 }
 MANIFEST

@@ -2,7 +2,19 @@
 (function () {
   const S = App.state;
 
-  function esc(str) { const d = document.createElement('div'); d.textContent = str; return d.innerHTML; }
+  // Escape for both HTML text and quoted attribute values ("..." and '...').
+  function esc(str) {
+    return String(str == null ? '' : str)
+      .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+  }
+
+  // Only allow plain colour values in style attributes (hex, rgb/hsl, names).
+  function safeColor(c) {
+    if (typeof c !== 'string') return '';
+    const t = c.trim();
+    return /^(#[0-9a-fA-F]{3,8}|(rgb|hsl)a?\([0-9.,%\s]+\)|[a-zA-Z]{3,20})$/.test(t) ? t : '';
+  }
 
   const URL_RE = /https?:\/\/[^\s"'<>)\]]+/g;
   function linkifyLog(escapedLine) {
@@ -68,10 +80,10 @@
   document.addEventListener('click', hideCtxMenu);
   document.addEventListener('keydown', (e) => { if (e.key === 'Escape') hideCtxMenu(); });
 
-  App.utils = { esc, linkifyLog, versionSatisfies, formatTimeAgo, getCommandsSummary, showCtxMenu, hideCtxMenu };
+  App.utils = { esc, safeColor, linkifyLog, versionSatisfies, formatTimeAgo, getCommandsSummary, showCtxMenu, hideCtxMenu };
 
   // Allow tests to require these as a Node module
   if (typeof module !== 'undefined' && module.exports) {
-    module.exports = { esc, linkifyLog, versionSatisfies, formatTimeAgo, getCommandsSummary };
+    module.exports = { esc, safeColor, linkifyLog, versionSatisfies, formatTimeAgo, getCommandsSummary };
   }
 })();
