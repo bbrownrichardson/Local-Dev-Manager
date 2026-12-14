@@ -5,7 +5,7 @@ const { execSync, execFileSync } = require('child_process');
 
 // Core
 const config = require('../core/config');
-const { startProject, stopProject, getRunningProcesses, checkProjectPort, freeProjectPort } = require('../core/process-manager');
+const { startProject, stopProject, getRunningProcesses, checkProjectPort, freeProjectPort, findPortHolders } = require('../core/process-manager');
 const logger = require('../core/logger');
 
 // Services
@@ -20,6 +20,54 @@ const terminal = require('../features/terminal');
 const tunnel = require('../features/tunnel');
 const env = require('../features/env');
 const updater = require('../features/updater');
+
+// ── Config import validation ─────────────────────────────────────
+// An exported config may come from someone else. Coerce every known field to
+// the expected type and drop anything malformed, so a crafted file can't
+// smuggle markup into the UI (icons, colours, ids) or crash the app.
+const str = (v, max = 4096) => (typeof v === 'string' ? v.slice(0, max) : '');
+const COLOR_RE = /^(#[0-9a-fA-F]{3,8}|(rgb|hsl)a?\([0-9.,%\s]+\)|[a-zA-Z]{3,20})$/;
+
+function sanitizeProject(p) {
+  if (!p || typeof p !== 'object' || Array.isArray(p)) return null;
+  const id = str(p.id, 100);
+  if (!/^[A-Za-z0-9_-]{1,100}$/.test(id)) return null;
+  const out = { ...p, id, name: str(p.name, 200) || 'Untitled', path: str(p.path) };
+  out.command = str(p.command);
+  out.commands = Array.isArray(p.commands)
+    ? p.commands.filter(c => c && typeof c === 'object').map(c => ({ label: str(c.label, 200), cmd: str(c.cmd), cwd: str(c.cwd) }))
+    : [];
+  out.url = /^https?:\/\//i.test(str(p.url)) ? str(p.url, 2048) : '';
+  out.color = COLOR_RE.test(str(p.color, 40)) ? p.color : '';
+  out.icon = str(p.icon, 16).replace(/[<>&"']/g, '');
+  out.autoRestart = p.autoRestart === true;
+  if (p.lastStarted !== undefined) out.lastStarted = Number.isFinite(p.lastStarted) ? p.lastStarted : undefined;
+  if (p.gitIdentity && typeof p.gitIdentity === 'object') {
+    out.gitIdentity = { name: str(p.gitIdentity.name, 200), email: str(p.gitIdentity.email, 200) };
+  } else delete out.gitIdentity;
+  out.envVars = str(p.envVars, 65536); // "KEY=value" lines
+  return out;
+}
+
+function sanitizeImport(data) {
+  if (!data || typeof data !== 'object') throw new Error('Invalid config file');
+  const result = {};
+  if (data.projects !== undefined) {
+    if (!Array.isArray(data.projects)) throw new Error('Invalid config: projects must be a list');
+    result.projects = data.projects.map(sanitizeProject).filter(Boolean);
+  }
+  if (data.profiles !== undefined) {
+    if (!Array.isArray(data.profiles)) throw new Error('Invalid config: profiles must be a list');
+    result.profiles = data.profiles
+      .filter(pr => pr && typeof pr === 'object')
+      .map(pr => ({ id: str(pr.id, 100), name: str(pr.name, 200), projectIds: Array.isArray(pr.projectIds) ? pr.projectIds.map(x => str(x, 100)).filter(Boolean) : [] }));
+  }
+  if (data.settings !== undefined) {
+    if (!data.settings || typeof data.settings !== 'object' || Array.isArray(data.settings)) throw new Error('Invalid config: settings must be an object');
+    result.settings = data.settings;
+  }
+  return result;
+}
 
 /**
  * Register all IPC handlers.
@@ -99,7 +147,7 @@ function registerAll() {
       } else if (process.platform === 'linux') {
         spawn('x-terminal-emulator', [], { cwd: dirPath, detached: true });
       } else {
-        spawn('cmd', ['/c', 'start', 'cmd', '/k', `cd /d "${dirPath}"`], { detached: true, shell: true });
+        spawn('cmd', ['/c', 'start', 'cmd'], { cwd: dirPath, detached: true });
       }
       return true;
     } catch (e) { console.error('Error in open-terminal:', e); return { error: e.message }; }
@@ -145,9 +193,10 @@ function registerAll() {
 
   ipcMain.handle('import-config', async (_e, data) => {
     try {
-      if (data.projects) config.saveProjects(data.projects);
-      if (data.profiles) config.saveProfiles(data.profiles);
-      if (data.settings) config.saveSettings(data.settings);
+      const clean = sanitizeImport(data);
+      if (clean.projects) config.saveProjects(clean.projects);
+      if (clean.profiles) config.saveProfiles(clean.profiles);
+      if (clean.settings) config.saveSettings(clean.settings);
       return true;
     } catch (e) { console.error('Error in import-config:', e); return { error: e.message }; }
   });
@@ -177,34 +226,30 @@ function registerAll() {
   });
 
   ipcMain.handle('kill-port', async (_e, pid, port) => {
-    const killed = new Set();
-    // If port is provided, find ALL pids on that port (handles child processes)
-    if (port && (process.platform === 'darwin' || process.platform === 'linux')) {
-      try {
-        const out = execSync(`lsof -ti:${parseInt(port)}`, { encoding: 'utf-8', timeout: 3000 }).trim();
-        for (const p of out.split('\n')) {
-          const n = parseInt(p);
-          if (n) killed.add(n);
-        }
-      } catch (_) {}
+    // Only kill processes LISTENING on the port. `lsof -i:PORT` also matches
+    // clients connected to it (e.g. the browser tab showing the app).
+    const targets = new Set();
+    const portNum = parseInt(port, 10);
+    if (Number.isInteger(portNum) && portNum > 0) {
+      for (const h of findPortHolders(portNum)) targets.add(h.pid);
+    } else if (Number.isInteger(pid) && pid > 1) {
+      targets.add(pid);
     }
-    // Always include the originally reported pid
-    if (pid) killed.add(pid);
+    targets.delete(process.pid);
+    if (targets.size === 0) return { error: 'No listening process found' };
 
     let lastError = null;
-    for (const p of killed) {
-      try { process.kill(p, 'SIGTERM'); } catch (_) {
-        try { process.kill(p, 'SIGKILL'); } catch (e) { lastError = e.message; }
-      }
+    for (const p of targets) {
+      try { process.kill(p, 'SIGTERM'); } catch (e) { lastError = e.message; }
     }
     // Force-kill any survivors after a short delay
     setTimeout(() => {
-      for (const p of killed) {
+      for (const p of targets) {
         try { process.kill(p, 'SIGKILL'); } catch (_) {}
       }
     }, 1500);
 
-    return killed.size > 0 ? { success: true, killed: killed.size } : { error: lastError || 'No processes found' };
+    return lastError && targets.size === 1 ? { error: lastError } : { success: true, killed: targets.size };
   });
 
   ipcMain.handle('check-health', async (_e, url) => {
@@ -266,15 +311,22 @@ function registerAll() {
   ipcMain.handle('git-clone', async (_e, url, dest) => {
     try {
       if (!fs.existsSync(dest)) return { error: `Destination does not exist: ${dest}` };
-      const repoName = url.replace(/\.git$/, '').split('/').pop() || 'repo';
+      if (typeof url !== 'string' || !url.trim() || url.trim().startsWith('-')) return { error: 'Invalid repository URL' };
+      url = url.trim();
+      if (/^ext::/i.test(url)) return { error: 'Unsupported repository URL' };
+      // Derive a safe folder name: last path segment, no traversal or odd characters.
+      let repoName = url.replace(/\/+$/, '').replace(/\.git$/, '').split(/[\/:]/).pop() || 'repo';
+      repoName = repoName.replace(/[^A-Za-z0-9._-]/g, '-').replace(/^[.-]+/, '') || 'repo';
       const targetPath = path.join(dest, repoName);
       // Run via a login shell so git inherits the full user environment —
       // SSH agent, credential helpers, PATH — exactly like a terminal would.
       const { spawn } = require('child_process');
       const shell = process.env.SHELL || '/bin/zsh';
-      const cmd = `git clone ${JSON.stringify(url)} ${JSON.stringify(targetPath)}`;
+      // "$1"/"$2" are expanded by the shell as plain strings, so nothing in the
+      // URL or path can be interpreted as shell syntax.
+      const cmd = 'git -c protocol.ext.allow=never clone -- "$1" "$2"';
       await new Promise((resolve, reject) => {
-        const proc = spawn(shell, ['-l', '-c', cmd], {
+        const proc = spawn(shell, ['-l', '-c', cmd, 'ldm-clone', url, targetPath], {
           env: process.env,
           stdio: ['ignore', 'pipe', 'pipe']
         });
@@ -296,15 +348,15 @@ function registerAll() {
   ipcMain.handle('scaffold-project', async (_e, tpl, name, dest) => {
     try {
       if (!fs.existsSync(dest)) return { error: `Destination does not exist: ${dest}` };
+      if (typeof name !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/.test(name)) {
+        return { error: 'Project name may only contain letters, numbers, ".", "_" and "-", and must start with a letter or number' };
+      }
       const targetPath = path.join(dest, name);
       const env = { ...process.env, npm_config_yes: 'true' };
 
       const cmds = {
-        'vite-react': `npm create vite@latest "${name}" -- --template react`,
-        'nextjs':     `npx create-next-app@latest "${name}" --yes`,
-        'node':       null, // manual setup
-        'python':     null,
-        'go':         null,
+        'vite-react': ['npm', ['create', 'vite@latest', name, '--', '--template', 'react']],
+        'nextjs':     ['npx', ['create-next-app@latest', name, '--yes']],
       };
 
       if (tpl === 'node') {
@@ -315,15 +367,15 @@ function registerAll() {
         fs.mkdirSync(targetPath, { recursive: true });
         fs.writeFileSync(path.join(targetPath, 'main.py'), '# Entry point\nprint("Hello!")\n');
         fs.writeFileSync(path.join(targetPath, 'requirements.txt'), '');
-        execSync(`python3 -m venv "${path.join(targetPath, 'venv')}"`, { encoding: 'utf-8', timeout: 30000, env });
+        execFileSync('python3', ['-m', 'venv', path.join(targetPath, 'venv')], { encoding: 'utf-8', timeout: 30000, env });
       } else if (tpl === 'go') {
         fs.mkdirSync(targetPath, { recursive: true });
-        execSync(`go mod init ${name}`, { cwd: targetPath, encoding: 'utf-8', timeout: 15000, env });
+        execFileSync('go', ['mod', 'init', name], { cwd: targetPath, encoding: 'utf-8', timeout: 15000, env });
         fs.writeFileSync(path.join(targetPath, 'main.go'), `package main\n\nimport "fmt"\n\nfunc main() {\n\tfmt.Println("Hello!")\n}\n`);
       } else {
-        const cmd = cmds[tpl];
+        const cmd = Object.prototype.hasOwnProperty.call(cmds, tpl) ? cmds[tpl] : null;
         if (!cmd) return { error: `Unknown template: ${tpl}` };
-        execSync(cmd, { cwd: dest, encoding: 'utf-8', timeout: 120000, env });
+        execFileSync(cmd[0], cmd[1], { cwd: dest, encoding: 'utf-8', timeout: 120000, env });
       }
 
       return { path: targetPath, name };
@@ -344,30 +396,33 @@ function registerAll() {
   });
 
   ipcMain.handle('git-stage', async (_e, cwd, filePath) => {
-    const result = git.gitExec(cwd, `add -- "${filePath}"`);
+    if (!git.resolveInRepo(cwd, filePath)) return { error: 'Invalid path' };
+    const result = git.gitExec(cwd, ['add', '--', filePath]);
     return result !== null ? { success: true } : { error: 'Failed to stage file' };
   });
 
   ipcMain.handle('git-unstage', async (_e, cwd, filePath) => {
-    const result = git.gitExec(cwd, `reset HEAD -- "${filePath}"`);
+    if (!git.resolveInRepo(cwd, filePath)) return { error: 'Invalid path' };
+    const result = git.gitExec(cwd, ['reset', '-q', 'HEAD', '--', filePath]);
     return result !== null ? { success: true } : { error: 'Failed to unstage file' };
   });
 
   ipcMain.handle('git-stage-all', async (_e, cwd) => {
-    const result = git.gitExec(cwd, 'add -A');
+    const result = git.gitExec(cwd, ['add', '-A']);
     return result !== null ? { success: true } : { error: 'Failed to stage all' };
   });
 
   ipcMain.handle('git-unstage-all', async (_e, cwd) => {
-    const result = git.gitExec(cwd, 'reset HEAD');
+    const result = git.gitExec(cwd, ['reset', '-q', 'HEAD']);
     return result !== null ? { success: true } : { error: 'Failed to unstage all' };
   });
 
   ipcMain.handle('git-commit', async (_e, cwd, message) => {
     try {
-      execSync(`git commit -m "${message.replace(/"/g, '\\"')}"`, { cwd, encoding: 'utf-8', timeout: 15000, env: process.env });
+      if (typeof message !== 'string' || !message.trim()) return { error: 'Commit message is empty' };
+      git.gitRun(cwd, ['commit', '-F', '-'], { timeout: 15000, input: message });
       return { success: true };
-    } catch (e) { return { error: e.stderr || e.message }; }
+    } catch (e) { return { error: e.message }; }
   });
 
   ipcMain.handle('git-pull', async (_e, cwd) => {
@@ -385,7 +440,7 @@ function registerAll() {
   });
 
   ipcMain.handle('git-stash', async (_e, cwd) => {
-    const result = git.gitExec(cwd, 'stash');
+    const result = git.gitExec(cwd, ['stash']);
     return result !== null ? { success: true, output: result } : { error: 'Stash failed' };
   });
 
@@ -398,28 +453,32 @@ function registerAll() {
 
   ipcMain.handle('git-checkout-branch', async (_e, cwd, branch) => {
     try {
-      execSync(`git checkout "${branch}"`, { cwd, encoding: 'utf-8', timeout: 10000, env: process.env });
+      if (!git.isValidBranchName(cwd, branch)) return { error: 'Invalid branch name' };
+      git.gitRun(cwd, ['checkout', branch, '--'], { timeout: 10000 });
       return { success: true };
-    } catch (e) { return { error: e.stderr || e.message }; }
+    } catch (e) { return { error: e.message }; }
   });
 
   ipcMain.handle('git-create-branch', async (_e, cwd, branch) => {
     try {
-      execSync(`git checkout -b "${branch}"`, { cwd, encoding: 'utf-8', timeout: 10000, env: process.env, stdio: ['pipe', 'pipe', 'pipe'] });
+      if (!git.isValidBranchName(cwd, branch)) return { error: 'Invalid branch name' };
+      git.gitRun(cwd, ['checkout', '-b', branch], { timeout: 10000 });
       return { success: true };
-    } catch (e) { return { error: e.stderr || e.message }; }
+    } catch (e) { return { error: e.message }; }
   });
 
   ipcMain.handle('git-discard-file', async (_e, cwd, filePath) => {
     try {
-      const status = git.gitExec(cwd, `status --porcelain -- "${filePath}"`);
+      const full = git.resolveInRepo(cwd, filePath);
+      if (!full) return { error: 'Invalid path' };
+      const status = git.gitExec(cwd, ['status', '--porcelain', '--', filePath]);
       if (status && status.startsWith('??')) {
-        fs.unlinkSync(path.join(cwd, filePath));
+        fs.unlinkSync(full);
       } else {
-        execSync(`git checkout -- "${filePath}"`, { cwd, encoding: 'utf-8', timeout: 5000, env: process.env });
+        git.gitRun(cwd, ['checkout', '--', filePath]);
       }
       return { success: true };
-    } catch (e) { return { error: e.stderr || e.message }; }
+    } catch (e) { return { error: e.message }; }
   });
 
   // ── Git identity ───────────────────────────────────────────────────
@@ -514,8 +573,10 @@ function registerAll() {
     catch (e) { console.error('Error in check-for-update:', e); return { error: e.message }; }
   });
 
-  ipcMain.handle('install-update', async (_e, downloadUrl) => {
-    try { return await updater.downloadAndInstall(downloadUrl); }
+  // The renderer's argument is ignored: the updater installs only from the
+  // manifest it fetched and validated itself.
+  ipcMain.handle('install-update', async () => {
+    try { return await updater.downloadAndInstall(); }
     catch (e) { console.error('Error in install-update:', e); return { error: e.message }; }
   });
 
@@ -530,4 +591,5 @@ function registerAll() {
   });
 }
 
-module.exports = { registerAll };
+module.exports = {
+  sanitizeImport, registerAll };

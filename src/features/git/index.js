@@ -1,26 +1,64 @@
 const path = require('path');
 const fs = require('fs');
-const { execSync } = require('child_process');
+const { execFileSync } = require('child_process');
 
-function gitExec(cwd, args) {
-  try {
-    return execSync(`git ${args}`, { cwd, encoding: 'utf-8', timeout: 5000, env: process.env, stdio: ['pipe', 'pipe', 'pipe'] }).trim();
-  } catch (e) {
-    return null;
+// All git calls pass arguments as an array (no shell), so file names, branch
+// names and commit messages are never interpreted as shell syntax.
+// protocol.ext.allow=never blocks the ext:: transport, which can run commands.
+const GIT_BASE_ARGS = ['-c', 'protocol.ext.allow=never', '-c', 'core.quotePath=false'];
+
+function runGit(cwd, args, opts = {}) {
+  return execFileSync('git', [...GIT_BASE_ARGS, ...args], {
+    cwd, encoding: 'utf-8', timeout: opts.timeout || 5000, env: process.env,
+    stdio: ['pipe', 'pipe', 'pipe'], maxBuffer: 32 * 1024 * 1024,
+    ...(opts.input !== undefined ? { input: opts.input } : {}),
+  });
+}
+
+/** Run git, return trimmed stdout or null on failure. */
+function gitExec(cwd, args, opts) {
+  try { return runGit(cwd, args, opts).trim(); } catch (_) { return null; }
+}
+
+/** Run git, return stdout or throw an Error carrying git's stderr. */
+function gitRun(cwd, args, opts) {
+  try { return runGit(cwd, args, opts); } catch (e) {
+    const err = new Error(((e.stderr || '') + '').trim() || e.message);
+    throw err;
   }
 }
 
-function gitRunSync(cwd, argStr) {
-  try {
-    console.log('[git] running: git ' + argStr);
-    const t0 = Date.now();
-    const out = execSync(`git ${argStr}`, { cwd, encoding: 'utf-8', timeout: 5000, stdio: ['pipe', 'pipe', 'pipe'] }).trim();
-    console.log('[git] done in ' + (Date.now() - t0) + 'ms: git ' + argStr.substring(0, 30));
-    return out;
-  } catch (e) {
-    console.log('[git] failed: git ' + argStr.substring(0, 30) + ' → ' + (e.message || '').substring(0, 80));
-    return null;
+/** Branch names must pass git's own validation (also rejects leading "-"). */
+function isValidBranchName(cwd, name) {
+  if (typeof name !== 'string' || !name || name.startsWith('-')) return false;
+  return gitExec(cwd, ['check-ref-format', '--branch', name]) !== null;
+}
+
+/**
+ * Resolve a repo-relative path and make sure it stays inside the repo.
+ * Returns the absolute path, or null if it escapes (e.g. "../../etc").
+ */
+function resolveInRepo(cwd, filePath) {
+  if (typeof filePath !== 'string' || !filePath) return null;
+  const root = path.resolve(cwd);
+  const full = path.resolve(root, filePath);
+  if (full !== root && !full.startsWith(root + path.sep)) return null;
+  return full;
+}
+
+/** Parse `git status --porcelain -z` (paths are raw, never quoted). */
+function parsePorcelainZ(out) {
+  const entries = [];
+  const parts = out.split('\0');
+  for (let i = 0; i < parts.length; i++) {
+    const rec = parts[i];
+    if (!rec || rec.length < 4) continue;
+    const ix = rec[0], wt = rec[1], fp = rec.substring(3);
+    entries.push({ ix, wt, path: fp });
+    // Renames/copies are followed by the original path as its own field.
+    if (ix === 'R' || ix === 'C' || wt === 'R' || wt === 'C') i++;
   }
+  return entries;
 }
 
 function gitGetFullStatus(cwd) {
@@ -29,8 +67,7 @@ function gitGetFullStatus(cwd) {
 
   // Check for .git — also check parent dirs (submodule/worktree)
   try {
-    const gitCheck = execSync('git rev-parse --git-dir', { cwd, encoding: 'utf-8', timeout: 2000, stdio: ['pipe', 'pipe', 'pipe'] }).trim();
-    console.log('[git] git-dir check ok:', gitCheck);
+    runGit(cwd, ['rev-parse', '--git-dir'], { timeout: 2000 });
   } catch (e) {
     console.log('[git] not a git repo:', cwd);
     return { error: 'Not a git repository' };
@@ -40,31 +77,32 @@ function gitGetFullStatus(cwd) {
     // Detect if repo has any commits (fresh init = no HEAD)
     let hasCommits = false;
     try {
-      execSync('git rev-parse HEAD', { cwd, encoding: 'utf-8', timeout: 2000, stdio: ['pipe', 'pipe', 'pipe'] });
+      runGit(cwd, ['rev-parse', 'HEAD'], { timeout: 2000 });
       hasCommits = true;
     } catch (_) {}
 
     const branch = hasCommits
-      ? (gitRunSync(cwd, 'rev-parse --abbrev-ref HEAD') || 'unknown')
-      : (gitRunSync(cwd, 'symbolic-ref --short HEAD') || 'main');
+      ? (gitExec(cwd, ['rev-parse', '--abbrev-ref', 'HEAD']) || 'unknown')
+      : (gitExec(cwd, ['symbolic-ref', '--short', 'HEAD']) || 'main');
 
-    const statusOut = gitRunSync(cwd, 'status --porcelain') || '';
-    const stashOut = hasCommits ? (gitRunSync(cwd, 'stash list') || '') : '';
-    const logOut = hasCommits ? (gitRunSync(cwd, 'log --format=%h||%s||%an||%ar -15') || '') : '';
-    const branchListOut = gitRunSync(cwd, 'branch --no-color') || '';
+    let statusOut = '';
+    try { statusOut = runGit(cwd, ['status', '--porcelain', '-z', '--untracked-files=all']); } catch (_) {}
+    const stashOut = hasCommits ? (gitExec(cwd, ['stash', 'list']) || '') : '';
+    const logOut = hasCommits ? (gitExec(cwd, ['log', '--format=%h||%s||%an||%ar', '-15']) || '') : '';
+    const branchListOut = gitExec(cwd, ['branch', '--no-color', '--format=%(refname:short)']) || '';
 
     // Check if any remote exists at all
-    const remoteListOut = gitRunSync(cwd, 'remote') || '';
+    const remoteListOut = gitExec(cwd, ['remote']) || '';
     const hasAnyRemote = remoteListOut.trim().length > 0;
 
     // Remote tracking — often fails, that's ok
     let ahead = 0, behind = 0, tracking = null;
     if (hasCommits && hasAnyRemote) {
       try {
-        tracking = execSync('git rev-parse --abbrev-ref @{upstream}', { cwd, encoding: 'utf-8', timeout: 2000, stdio: ['pipe', 'pipe', 'pipe'] }).trim();
+        tracking = runGit(cwd, ['rev-parse', '--abbrev-ref', '@{upstream}'], { timeout: 2000 }).trim();
       } catch (_) {}
       if (tracking) {
-        const counts = gitRunSync(cwd, 'rev-list --left-right --count HEAD...@{upstream}');
+        const counts = gitExec(cwd, ['rev-list', '--left-right', '--count', 'HEAD...@{upstream}']);
         if (counts) {
           const parts = counts.split('\t').map(Number);
           ahead = parts[0] || 0;
@@ -78,10 +116,7 @@ function gitGetFullStatus(cwd) {
     const unstaged = [];
     const untracked = [];
     const conflicts = [];
-    for (const line of statusOut.split('\n').filter(Boolean)) {
-      const ix = line[0];
-      const wt = line[1];
-      const fp = line.substring(3);
+    for (const { ix, wt, path: fp } of parsePorcelainZ(statusOut)) {
       if (ix === 'U' || wt === 'U') { conflicts.push(fp); unstaged.push({ path: fp, status: 'conflict' }); continue; }
       if (ix === '?' && wt === '?') { untracked.push(fp); continue; }
       if (ix !== ' ' && ix !== '?') {
@@ -99,16 +134,17 @@ function gitGetFullStatus(cwd) {
       return { hash: p[0] || '', message: p[1] || '', author: p[2] || '', date: p[3] || '' };
     });
 
-    const branches = branchListOut.split('\n').map(b => b.replace(/^\*?\s*/, '').trim()).filter(Boolean);
+    const branches = branchListOut.split('\n').map(b => b.trim()).filter(Boolean);
 
     // Get remote URL for commit links (only if a remote exists)
     let remoteUrl = null;
     if (hasAnyRemote) {
-      const rawRemote = gitRunSync(cwd, 'remote get-url origin');
+      const rawRemote = gitExec(cwd, ['remote', 'get-url', 'origin']);
       if (rawRemote) {
         remoteUrl = rawRemote
           .replace(/^git@([^:]+):/, 'https://$1/')
           .replace(/\.git$/, '');
+        if (!/^https?:\/\//i.test(remoteUrl)) remoteUrl = null;
       }
     }
 
@@ -119,14 +155,15 @@ function gitGetFullStatus(cwd) {
 }
 
 function gitGetDiff(cwd, filePath, staged) {
-  const flag = staged ? '--cached' : '';
-  const diff = gitExec(cwd, `diff ${flag} -- "${filePath}"`);
+  const full = resolveInRepo(cwd, filePath);
+  if (!full) return '(invalid path)';
+  const args = staged ? ['diff', '--cached', '--', filePath] : ['diff', '--', filePath];
+  const diff = gitExec(cwd, args);
   if (diff) return diff;
   // For untracked files, show the file content
   if (!staged) {
     try {
-      const fullPath = path.join(cwd, filePath);
-      const content = fs.readFileSync(fullPath, 'utf-8');
+      const content = fs.readFileSync(full, 'utf-8');
       return content.length > 10000 ? content.substring(0, 10000) + '\n... (truncated)' : content;
     } catch (_) { return '(unable to read file)'; }
   }
@@ -135,7 +172,10 @@ function gitGetDiff(cwd, filePath, staged) {
 
 module.exports = {
   gitExec,
-  gitRunSync,
+  gitRun,
+  isValidBranchName,
+  resolveInRepo,
+  parsePorcelainZ,
   gitGetFullStatus,
   gitGetDiff
 };

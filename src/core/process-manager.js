@@ -319,6 +319,7 @@ module.exports = {
   stopAllProjects,
   checkProjectPort,
   freeProjectPort,
+  findPortHolders,
   getRunningProcesses,
   setTunnelStopper,
 };

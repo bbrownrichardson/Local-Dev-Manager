@@ -1,7 +1,7 @@
 // ── Sidebar & Profiles ────────────────────────────────────────────
 (function () {
   const S = App.state;
-  const { esc, getCommandsSummary, showCtxMenu } = App.utils;
+  const { esc, safeColor, getCommandsSummary, showCtxMenu } = App.utils;
 
   function renderSidebar() {
     const list = document.getElementById('project-list');
@@ -11,13 +11,14 @@
       const git = S.gitCache[p.id];
       const gitHtml = git ? '<span class="git-badge ' + (git.dirty ? 'dirty' : '') + '">' + esc(git.branch) + (git.dirty ? ' +' + git.changes : '') + '</span>' : '';
       const isRunning = (S.statuses[p.id] || 'stopped') === 'running';
+      const color = safeColor(p.color);
       return '\
-      <div class="project-item ' + (p.id === S.selectedId ? 'active' : '') + '" data-id="' + p.id + '" data-idx="' + i + '" draggable="true">\
-        ' + (p.color ? '<div class="project-color-dot" style="background:' + p.color + '"></div>' : '') + '\
+      <div class="project-item ' + (p.id === S.selectedId ? 'active' : '') + '" data-id="' + esc(p.id) + '" data-idx="' + i + '" draggable="true">\
+        ' + (color ? '<div class="project-color-dot" style="background:' + color + '"></div>' : '') + '\
         <div class="project-dot ' + ((!p.command && !(p.commands && p.commands.length)) ? 'workspace' : (S.statuses[p.id] || 'stopped')) + '"></div>\
         <div class="project-item-info">\
           <div class="project-item-row-top">\
-            <div class="project-item-name">' + (p.icon ? '<span style="font-size:14px;margin-right:6px;">' + p.icon + '</span>' : '') + esc(p.name) + '</div>\
+            <div class="project-item-name">' + (p.icon ? '<span style="font-size:14px;margin-right:6px;">' + esc(p.icon) + '</span>' : '') + esc(p.name) + '</div>\
             <div class="project-item-btns">\
               ' + (p.command ? (isRunning
                 ? '<button class="pib pib-stop" data-action="stop" title="Stop">&#9632;</button>\

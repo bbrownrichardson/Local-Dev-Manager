@@ -35,7 +35,7 @@
     text.textContent = 'Downloading update...';
 
     try {
-      var result = await window.api.installUpdate(S.updateInfo.downloadUrl);
+      var result = await window.api.installUpdate();
       if (result.error) {
         text.textContent = 'Update failed: ' + result.error;
         btn.textContent = 'Retry';

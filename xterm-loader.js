@@ -27,40 +27,29 @@
       });
     }
 
-    // Try local node_modules first, fall back to CDN
+    // Bundled with the app only. (A CDN fallback used to load remote code into
+    // a renderer that can run shell commands; the CSP now forbids it anyway.)
     const localBase = './node_modules/@xterm';
-    const cdnBase = 'https://cdn.jsdelivr.net/npm';
+    const warn = (what) => (e) => console.warn('[xterm-loader] failed to load ' + what, e && e.target && e.target.src);
 
     async function init() {
       // Load CSS
-      await loadCSS(`${localBase}/xterm/css/xterm.css`).catch(() =>
-        loadCSS(`${cdnBase}/@xterm/xterm@5.5.0/css/xterm.min.css`)
-      );
+      await loadCSS(`${localBase}/xterm/css/xterm.css`);
 
       // Load xterm.js
-      await loadScript(`${localBase}/xterm/lib/xterm.js`).catch(() =>
-        loadScript(`${cdnBase}/@xterm/xterm@5.5.0/lib/xterm.js`)
-      );
+      await loadScript(`${localBase}/xterm/lib/xterm.js`).catch(warn('xterm'));
 
       // Load fit addon
-      await loadScript(`${localBase}/addon-fit/lib/addon-fit.js`).catch(() =>
-        loadScript(`${cdnBase}/@xterm/addon-fit@0.10.0/lib/addon-fit.js`)
-      );
+      await loadScript(`${localBase}/addon-fit/lib/addon-fit.js`).catch(warn('addon-fit'));
 
       // Load web-links addon
-      await loadScript(`${localBase}/addon-web-links/lib/addon-web-links.js`).catch(() =>
-        loadScript(`${cdnBase}/@xterm/addon-web-links@0.11.0/lib/addon-web-links.js`)
-      );
+      await loadScript(`${localBase}/addon-web-links/lib/addon-web-links.js`).catch(warn('addon-web-links'));
 
       // Load search addon
-      await loadScript(`${localBase}/addon-search/lib/addon-search.js`).catch(() =>
-        loadScript(`${cdnBase}/@xterm/addon-search@0.15.0/lib/addon-search.js`)
-      );
+      await loadScript(`${localBase}/addon-search/lib/addon-search.js`).catch(warn('addon-search'));
 
       // Load unicode11 addon (fixes emoji width calculation)
-      await loadScript(`${localBase}/addon-unicode11/lib/addon-unicode11.js`).catch(() =>
-        loadScript(`${cdnBase}/@xterm/addon-unicode11@0.8.0/lib/addon-unicode11.js`)
-      );
+      await loadScript(`${localBase}/addon-unicode11/lib/addon-unicode11.js`).catch(warn('addon-unicode11'));
     }
 
     // Store promise for renderer to await

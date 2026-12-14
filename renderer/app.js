@@ -92,8 +92,8 @@
 
     panel.innerHTML =
       '<div class="detail-header">' +
-        '<h1>' + (p.icon ? '<span style="margin-right:6px;">' + p.icon + '</span>' : '') + esc(p.name) + '</h1>' +
-        (hasCommand ? '<span class="status-badge ' + status + '"><span style="width:6px;height:6px;border-radius:50%;background:currentColor;"></span>' + status.charAt(0).toUpperCase() + status.slice(1) + '</span>' : '<span class="status-badge" style="opacity:0.45;">Workspace</span>') +
+        '<h1>' + (p.icon ? '<span style="margin-right:6px;">' + esc(p.icon) + '</span>' : '') + esc(p.name) + '</h1>' +
+        (hasCommand ? '<span class="status-badge ' + esc(status) + '"><span style="width:6px;height:6px;border-radius:50%;background:currentColor;"></span>' + status.charAt(0).toUpperCase() + status.slice(1) + '</span>' : '<span class="status-badge" style="opacity:0.45;">Workspace</span>') +
         '<div class="detail-actions">' +
           (hasCommand ? (isRunning
             ? '<button class="btn btn-stop" id="btn-toggle">' + icons.stop + ' Stop</button>'
