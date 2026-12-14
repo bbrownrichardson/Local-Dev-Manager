@@ -55,7 +55,9 @@ fi
 
 # Build
 echo "Building macOS DMG..."
-npm run build
+# --publish never: we ship via Google Drive, not GitHub Releases. Without it,
+# electron-builder tries to publish to GitHub in CI and fails (no token there).
+npm run build -- --publish never
 
 # Find the built DMG
 DMG=$(find "$ROOT_DIR/dist" -maxdepth 1 -name "*.dmg" -type f | head -1)
