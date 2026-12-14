@@ -140,12 +140,17 @@ jobs:
       - name: Install rclone
         run: brew install rclone
 
+      # Uses our own Google OAuth client ("LDM Releases" in Google Cloud), not
+      # rclone's shared one, which is rate-limited and being retired in 2026.
+      # The token must come from `rclone authorize drive <client_id> <secret>`.
       - name: Configure rclone
         run: |
           mkdir -p ~/.config/rclone
           cat > ~/.config/rclone/rclone.conf <<EOF
           [gdrive]
           type = drive
+          client_id = ${{ secrets.RCLONE_CLIENT_ID }}
+          client_secret = ${{ secrets.RCLONE_CLIENT_SECRET }}
           token = ${{ secrets.RCLONE_DRIVE_TOKEN }}
           EOF
 
