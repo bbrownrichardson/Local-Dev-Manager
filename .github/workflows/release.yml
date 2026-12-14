@@ -1,6 +1,23 @@
 name: Release
 
+# Releases automatically whenever something is merged into main.
+#   Bump size comes from the merged PR:
+#     label "major" | "BREAKING" in title | "type!:" title  -> major
+#     label "minor" | "feat:" title                          -> minor
+#     anything else                                          -> patch
+#   Label a PR "no-release" to merge without shipping.
+#   Merges that only touch docs/CI/tests don't release (paths-ignore).
+# "Run workflow" stays available as a manual fallback.
+
 on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - '**/*.md'
+      - 'docs/**'
+      - '.github/**'
+      - 'tests/**'
+      - '.claude/**'
   workflow_dispatch:
     inputs:
       bump:
@@ -13,6 +30,11 @@ on:
           - minor
           - major
 
+# One release at a time; a merge that lands mid-release waits its turn.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
 jobs:
   release:
     runs-on: macos-latest
@@ -24,25 +46,86 @@ jobs:
       GDRIVE_FOLDER_ID: ${{ secrets.GDRIVE_FOLDER_ID }}
       RCLONE_REMOTE: gdrive
       UPDATE_MANIFEST_ID: ${{ secrets.UPDATE_MANIFEST_ID }}
-      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      # Admin token: opens the version-bump PR and merges it past branch rules.
+      GH_TOKEN: ${{ secrets.RELEASE_TOKEN }}
+      AUTO_MERGE: "1"
     steps:
+      - name: Decide whether to release, and how big a bump
+        id: plan
+        env:
+          EVENT: ${{ github.event_name }}
+          INPUT_BUMP: ${{ inputs.bump }}
+          SHA: ${{ github.sha }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if [ -z "${GH_TOKEN}" ]; then
+            echo "::error::RELEASE_TOKEN secret is not set (production environment)."
+            exit 1
+          fi
+          if [ "$EVENT" = "workflow_dispatch" ]; then
+            echo "release=true" >> "$GITHUB_OUTPUT"
+            echo "bump=$INPUT_BUMP" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # Find the PR this push came from (merge commits map back to their PR).
+          PR=$(gh api "repos/$REPO/commits/$SHA/pulls" --jq '[.[] | select(.merged_at != null)][0] // empty')
+          [ -n "$PR" ] || PR='{}'   # direct push with no PR -> defaults (patch)
+          HEAD_REF=$(jq -r '.head.ref // ""' <<<"$PR")
+          TITLE=$(jq -r '.title // ""' <<<"$PR")
+          LABELS=$(jq -r '[.labels[]?.name] | join(",")' <<<"$PR")
+          echo "PR head: ${HEAD_REF:-<none>} | title: ${TITLE:-<none>} | labels: ${LABELS:-<none>}"
+
+          # Our own version-bump PR merging back must not start another release.
+          if [[ "$HEAD_REF" == release/* ]] || [[ "$TITLE" == "chore: release v"* ]]; then
+            echo "Version-bump merge; nothing to release."
+            echo "release=false" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          if [[ ",$LABELS," == *",no-release,"* ]]; then
+            echo "Labelled no-release; skipping."
+            echo "release=false" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+
+          BUMP=patch
+          if [[ ",$LABELS," == *",major,"* ]] || [[ "$TITLE" == *BREAKING* ]] || [[ "$TITLE" =~ ^[a-z]+(\([^\)]*\))?\!: ]]; then
+            BUMP=major
+          elif [[ ",$LABELS," == *",minor,"* ]] || [[ "$TITLE" =~ ^feat(\([^\)]*\))?: ]]; then
+            BUMP=minor
+          fi
+          echo "Bump: $BUMP"
+          echo "release=true" >> "$GITHUB_OUTPUT"
+          echo "bump=$BUMP" >> "$GITHUB_OUTPUT"
+
       - uses: actions/checkout@v4
+        if: steps.plan.outputs.release == 'true'
+        with:
+          ref: main
+          fetch-depth: 0
 
       - uses: actions/setup-node@v4
+        if: steps.plan.outputs.release == 'true'
         with:
           node-version: 20
           cache: npm
 
       - name: Install Python setuptools (needed by node-gyp)
+        if: steps.plan.outputs.release == 'true'
         run: pip3 install --break-system-packages setuptools
 
       - name: Install dependencies
+        if: steps.plan.outputs.release == 'true'
         run: npm ci
 
+      - name: Run tests
+        if: steps.plan.outputs.release == 'true'
+        run: npm test
+
       - name: Install rclone
+        if: steps.plan.outputs.release == 'true'
         run: brew install rclone
 
       - name: Configure rclone
+        if: steps.plan.outputs.release == 'true'
         run: |
           mkdir -p ~/.config/rclone
           cat > ~/.config/rclone/rclone.conf <<EOF
@@ -52,9 +135,11 @@ jobs:
           EOF
 
       - name: Configure git
+        if: steps.plan.outputs.release == 'true'
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
 
       - name: Run release
-        run: bash scripts/release.sh ${{ inputs.bump }}
+        if: steps.plan.outputs.release == 'true'
+        run: bash scripts/release.sh ${{ steps.plan.outputs.bump }}

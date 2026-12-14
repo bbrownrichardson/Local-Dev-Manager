@@ -158,6 +158,14 @@ PR_URL=$(gh pr create \
   --base "$MAIN_BRANCH" \
   --head "$RELEASE_BRANCH")
 
+# In CI (AUTO_MERGE=1, GH_TOKEN = admin token) merge the bump right away.
+# Tests already ran in the release job; the admin bypass covers main's
+# review/status-check rules, which a bot-opened PR can never satisfy.
+if [ "${AUTO_MERGE:-}" = "1" ]; then
+  echo "Merging $PR_URL..."
+  gh pr merge "$PR_URL" --merge --admin --delete-branch
+fi
+
 echo ""
 echo "========================================="
 echo " Release v$NEW_VERSION complete!"
